@@ -168,6 +168,7 @@ class MainActivity : Activity() {
             val countries=(if(category==trial) dbCountries() else all.map { it.country }.distinct()).sortedWith { a,b -> collator.compare(countryName(a),countryName(b)) }
             binding.contentDescription.text=if(trialBusy && category==trial) "${all.size} kanal • Liste güncelleniyor..." else "${all.size} kanal • ${countries.size} ülke" + if(category==trial) " • Kaydetmek için OK uzun basın" else ""
             if(category==trial) {
+                left.addView(item("M3U URL ile Deneme",16f) { m3uTrial(true) })
                 left.addView(item("📂 Dosya yükle",16f) { pickFile(502) })
                 left.addView(item("⚙️ Ayarlar",16f) { select(settings) })
                 left.addView(item("Tüm Kanallar",16f) { trialCountry="ALL"; trialQuery=""; renderRight() })
@@ -531,7 +532,7 @@ class MainActivity : Activity() {
             .retryOnConnectionFailure(true)
             .build()
     }
-    private fun importRemotePlaylist(u:String):Int {
+    private fun importRemotePlaylist(u:String,bucket:String):Int {
         val request = okhttp3.Request.Builder().url(u)
             .header("User-Agent", "DilekciWorldTV/1.0").get().build()
         val response = try { playlistClient.newCall(request).execute() }
@@ -543,7 +544,7 @@ class MainActivity : Activity() {
             val body = r.body ?: throw java.io.IOException("Boş sunucu yanıtı")
             try {
                 return body.byteStream().bufferedReader(Charsets.UTF_8).use {
-                    importDb("iptv",it,r.request.url.toString())
+                    importDb(bucket,it,r.request.url.toString())
                 }
             } catch(e:java.net.SocketTimeoutException) {
                 throw PlaylistTimeout("OkHttp liste verisi okunurken",e)
@@ -562,24 +563,25 @@ class MainActivity : Activity() {
         else -> "Liste okunamadı (${e.javaClass.simpleName})"
     }
     private fun input(h:String)=EditText(this).apply { hint=h; setSingleLine(true); textSize=18f }
-    private fun importTrialUrl(u:String) {
+    private fun importTrialUrl(u:String,isWorld:Boolean) {
+        val bucket=if(isWorld) "world" else "iptv"
         if(!u.startsWith("https://") && !u.startsWith("http://")) { toast("Geçerli URL girin"); return }
         if(busy) { toast("Liste yükleniyor"); return }; busy=true
         val progress=AlertDialog.Builder(this).setTitle("Deneme listesi yükleniyor").setMessage("Lütfen bekleyin...").setCancelable(false).create(); progress.show()
         Thread {
             val message=try {
-                val n=try { importRemotePlaylist(u) } catch(e:PlaylistTimeout) {
+                val n=try { importRemotePlaylist(u,bucket) } catch(e:PlaylistTimeout) {
                     runOnUiThread { if(!isDestroyed && !isFinishing) progress.setMessage("Zaman aşımı: ikinci deneme yapılıyor...") }
-                    importRemotePlaylist(u)
+                    importRemotePlaylist(u,bucket)
                 }
                 "$n yeni kanal eklendi"
             } catch(e:Exception) { connectionError(e) }
-            runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { progress.dismiss(); refreshDb(); select(iptvTrial); toast(message) } }
+            runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { progress.dismiss(); refreshDb(); select(if(isWorld) trial else iptvTrial); toast(message) } }
         }.start()
     }
-    private fun m3uTrial() {
+    private fun m3uTrial(isWorld:Boolean=false) {
         val e=input("M3U veya M3U8 URL")
-        AlertDialog.Builder(this).setTitle("M3U URL ile Deneme").setView(e).setPositiveButton("Bağlan") { _,_ -> importTrialUrl(e.text.toString().trim()) }.setNegativeButton("İptal",null).show()
+        AlertDialog.Builder(this).setTitle("M3U URL ile Deneme").setView(e).setPositiveButton("Bağlan") { _,_ -> importTrialUrl(e.text.toString().trim(),isWorld) }.setNegativeButton("İptal",null).show()
     }
     private fun pickFile(request:Int=501) { try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="*/*" },request) } catch(e:Exception) { toast("Dosya seçici bulunamadı") } }
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?) {
