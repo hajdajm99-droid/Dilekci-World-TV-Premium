@@ -146,6 +146,7 @@ class MainActivity : Activity() {
             left.addView(item("📂 Dosya yükle",16f) { pickFile(503) })
             left.addView(item("🔍 Kanal ara",16f) { searchTrial() })
             left.addView(item("📥 Tüm deneme listesini kaydet",16f) { chooseDestination(null) })
+            left.addView(item("🗑️ Kaydedilen kanalları yönet",16f) { chooseDeleteCategory() })
             left.addView(item("Deneme listesini temizle",16f) { clearTrial(false) })
             left.addView(item("⚙️ Ayarlar",16f) { select(settings) })
         } else if(category==iptv) {
@@ -273,6 +274,63 @@ class MainActivity : Activity() {
         chooseDestination(c)
     }
     private fun bucketCount(bucket:String):Int = db.rawQuery("SELECT count(*) FROM ch WHERE bucket=?",arrayOf(bucket)).use { it.moveToFirst(); it.getInt(0) }
+    private fun chooseDeleteCategory() {
+        if(busy) { toast("İşlem devam ediyor"); return }
+        val options=permanentBuckets.keys.toList()
+        AlertDialog.Builder(this).setTitle("Hangi kategori yönetilsin?")
+            .setItems(options.toTypedArray()) { _,i -> manageSavedCategory(options[i]) }
+            .setNegativeButton("İptal",null).show()
+    }
+    private fun manageSavedCategory(target:String) {
+        if(busy) return
+        val bucket=permanentBuckets.getValue(target)
+        val count=bucketCount(bucket)
+        if(count==0) { toast("Bu kategoride kayıt yok"); return }
+        AlertDialog.Builder(this).setTitle("$target • $count kanal")
+            .setItems(arrayOf("Tek kanal sil", "Tüm kayıtları sil")) { _,i ->
+                if(i==0) chooseSavedChannel(target) else confirmSavedDelete(target,null)
+            }.setNegativeButton("İptal",null).show()
+    }
+    private fun chooseSavedChannel(target:String) {
+        if(busy) return
+        val a=dbList(permanentBuckets.getValue(target))
+        if(a.isEmpty()) { toast("Bu kategoride kayıt yok"); return }
+        val dialog=AlertDialog.Builder(this).setTitle("$target: Silinecek kanal")
+            .setNegativeButton("İptal",null).create()
+        val lv=channelList(a) { i ->
+            val c=a[i]; dialog.dismiss(); confirmSavedDelete(target,c)
+        }
+        dialog.setView(lv)
+        dialog.show()
+        lv.requestFocus()
+    }
+    private fun confirmSavedDelete(target:String,channel:Channel?) {
+        if(busy) return
+        val bucket=permanentBuckets.getValue(target)
+        val description=if(channel==null) "${bucketCount(bucket)} kanalın tamamı" else channel.name
+        AlertDialog.Builder(this).setTitle("$target: Silme onayı")
+            .setMessage("$description silinsin mi? Yalnızca bu kategorideki kayıtlar silinir. IPTV Deneme ve diğer kategoriler korunur.")
+            .setPositiveButton("Sil") { _,_ -> deleteSaved(target,channel) }
+            .setNegativeButton("İptal",null).show()
+    }
+    private fun deleteSaved(target:String,channel:Channel?) {
+        if(busy) return
+        val bucket=permanentBuckets.getValue(target)
+        busy=true
+        val progress=AlertDialog.Builder(this).setMessage("Kayıtlar siliniyor...").setCancelable(false).create()
+        progress.show()
+        Thread {
+            val message=try {
+                val n=if(channel==null) db.delete("ch","bucket=?",arrayOf(bucket))
+                    else db.delete("ch","bucket=? AND url=?",arrayOf(bucket,channel.url))
+                "$n kanal silindi"
+            } catch(e:Exception) { "Silme işlemi başarısız" }
+            runOnUiThread {
+                busy=false
+                if(!isDestroyed && !isFinishing) { progress.dismiss(); toast(message); if(screen==null) render() }
+            }
+        }.start()
+    }
     private fun chooseDestination(channel:Channel?) {
         if(busy) { toast("İşlem devam ediyor"); return }
         val total=if(channel==null) bucketCount("iptv") else 1
