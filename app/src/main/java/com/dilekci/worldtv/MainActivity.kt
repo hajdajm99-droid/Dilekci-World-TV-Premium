@@ -169,7 +169,7 @@ class MainActivity : Activity() {
             binding.contentDescription.text=if(trialBusy && category==trial) "${all.size} kanal • Liste güncelleniyor..." else "${all.size} kanal • ${countries.size} ülke" + if(category==trial) " • Kaydetmek için OK uzun basın" else ""
             if(category==trial) {
                 left.addView(item("M3U URL ile Deneme",16f) { m3uTrial(true) })
-                left.addView(item("📂 Dosya yükle",16f) { pickFile(502) })
+                left.addView(item("📂 Dosya yükle",16f) { chooseImportCountry { c -> pendingWorldCountry=c; pickFile(502) } })
                 left.addView(item("⚙️ Ayarlar",16f) { select(settings) })
                 left.addView(item("Tüm Kanallar",16f) { trialCountry="ALL"; trialQuery=""; renderRight() })
                 left.addView(item("🔍 Kanal ara",16f) { searchTrial() })
@@ -370,9 +370,10 @@ class MainActivity : Activity() {
     private fun chooseWorldCountry(c:Channel) {
         if(channels.any { it.url==c.url }) { toast("Kanal zaten kayıtlı"); return }
         val collator=Collator.getInstance(tr)
-        val options=codes.sortedWith { a,b -> collator.compare(countryName(a),countryName(b)) }
+        val sorted=codes.sortedWith { a,b -> collator.compare(countryName(a),countryName(b)) }
+        val options=if(c.country in codes) listOf(c.country)+sorted.filter { it!=c.country } else sorted
         AlertDialog.Builder(this).setTitle("${c.name}: Ülke seçin")
-            .setItems(options.map { "${flag(it)} ${countryName(it)}" }.toTypedArray()) { _,i ->
+            .setItems(options.map { "${flag(it)} ${countryName(it)}" + if(it==c.country) " (Önerilen)" else "" }.toTypedArray()) { _,i ->
                 val chosen=c.copy(country=options[i])
                 if(channels.any { same(it,chosen) }) toast("Kanal zaten kayıtlı")
                 else AlertDialog.Builder(this).setTitle("Dünya TV'ye ekle")
@@ -532,7 +533,7 @@ class MainActivity : Activity() {
             .retryOnConnectionFailure(true)
             .build()
     }
-    private fun importRemotePlaylist(u:String,bucket:String):Int {
+    private fun importRemotePlaylist(u:String,bucket:String,manualCountry:String?=null):Int {
         val request = okhttp3.Request.Builder().url(u)
             .header("User-Agent", "DilekciWorldTV/1.0").get().build()
         val response = try { playlistClient.newCall(request).execute() }
@@ -544,7 +545,7 @@ class MainActivity : Activity() {
             val body = r.body ?: throw java.io.IOException("Boş sunucu yanıtı")
             try {
                 return body.byteStream().bufferedReader(Charsets.UTF_8).use {
-                    importDb(bucket,it,r.request.url.toString())
+                    importDb(bucket,it,r.request.url.toString(),manualCountry)
                 }
             } catch(e:java.net.SocketTimeoutException) {
                 throw PlaylistTimeout("OkHttp liste verisi okunurken",e)
@@ -563,16 +564,16 @@ class MainActivity : Activity() {
         else -> "Liste okunamadı (${e.javaClass.simpleName})"
     }
     private fun input(h:String)=EditText(this).apply { hint=h; setSingleLine(true); textSize=18f }
-    private fun importTrialUrl(u:String,isWorld:Boolean) {
+    private fun importTrialUrl(u:String,isWorld:Boolean,manualCountry:String?=null) {
         val bucket=if(isWorld) "world" else "iptv"
         if(!u.startsWith("https://") && !u.startsWith("http://")) { toast("Geçerli URL girin"); return }
         if(busy) { toast("Liste yükleniyor"); return }; busy=true
         val progress=AlertDialog.Builder(this).setTitle("Deneme listesi yükleniyor").setMessage("Lütfen bekleyin...").setCancelable(false).create(); progress.show()
         Thread {
             val message=try {
-                val n=try { importRemotePlaylist(u,bucket) } catch(e:PlaylistTimeout) {
+                val n=try { importRemotePlaylist(u,bucket,manualCountry) } catch(e:PlaylistTimeout) {
                     runOnUiThread { if(!isDestroyed && !isFinishing) progress.setMessage("Zaman aşımı: ikinci deneme yapılıyor...") }
-                    importRemotePlaylist(u,bucket)
+                    importRemotePlaylist(u,bucket,manualCountry)
                 }
                 "$n yeni kanal eklendi"
             } catch(e:Exception) { connectionError(e) }
@@ -581,18 +582,29 @@ class MainActivity : Activity() {
     }
     private fun m3uTrial(isWorld:Boolean=false) {
         val e=input("M3U veya M3U8 URL")
-        AlertDialog.Builder(this).setTitle("M3U URL ile Deneme").setView(e).setPositiveButton("Bağlan") { _,_ -> importTrialUrl(e.text.toString().trim(),isWorld) }.setNegativeButton("İptal",null).show()
+        AlertDialog.Builder(this).setTitle("M3U URL ile Deneme").setView(e).setPositiveButton("Bağlan") { _,_ -> if(isWorld) { val url=e.text.toString().trim(); chooseImportCountry { c -> importTrialUrl(url,true,c) } } else importTrialUrl(e.text.toString().trim(),false) }.setNegativeButton("İptal",null).show()
+    }
+    private var pendingWorldCountry:String?=null
+    private fun chooseImportCountry(action:(String?)->Unit) {
+        val options=codes.sortedWith { a,b -> Collator.getInstance(tr).compare(countryName(a),countryName(b)) }
+        AlertDialog.Builder(this).setTitle("Ülke belirleme yöntemi")
+            .setItems(arrayOf("Otomatik ülke tanıma","Elle ülke seçme")) { _,i ->
+                if(i==0) action(null) else AlertDialog.Builder(this).setTitle("Ülke seçin")
+                    .setItems(options.map { "${flag(it)} ${countryName(it)}" }.toTypedArray()) { _,j -> action(options[j]) }
+                    .setNegativeButton("İptal",null).show()
+            }.setNegativeButton("İptal",null).show()
     }
     private fun pickFile(request:Int=501) { try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="*/*" },request) } catch(e:Exception) { toast("Dosya seçici bulunamadı") } }
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?) {
         super.onActivityResult(requestCode,resultCode,data); if(requestCode !in 501..503) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy) { toast("Liste yükleniyor"); return }; busy=true
+        val manualCountry=if(requestCode==502) pendingWorldCountry else null; pendingWorldCountry=null
         Thread { try { val filename=contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use { c -> if(c.moveToFirst()) c.getString(0) else null } ?: "M3U dosyası"
             if(requestCode==501) {
                 val a=contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { parse(it) } ?: error("Dosya okunamadı")
                 runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) saveFile(filename,a) }
             } else {
                 val key=if(requestCode==502) "world" else "iptv"
-                val n=contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { importDb(key,it,null) } ?: error("Dosya okunamadı")
+                val n=contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { importDb(key,it,null,manualCountry) } ?: error("Dosya okunamadı")
                 runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { refreshDb(); select(if(requestCode==502) trial else iptvTrial); toast("$n yeni kanal: $filename") } }
             } } catch(e:Exception) { runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) toast(connectionError(e)) } } }.start()
     }
@@ -716,8 +728,28 @@ class MainActivity : Activity() {
             }
         }
     }
-    private fun importDb(bucket:String,reader:java.io.BufferedReader,base:String?):Int {
-        val root=base?.let { URL(it) }; val country=if(bucket=="world") "ZZ" else "IPTV"
+    private val countryLookup by lazy {
+        val map=mutableMapOf<String,String>()
+        codes.forEach { c -> listOf(c, countryName(c), Locale("",c).getDisplayCountry(Locale.ENGLISH), Locale("",c).getDisplayCountry(tr)).forEach { map[it.lowercase(Locale.ROOT)]=c } }
+        map.putAll(mapOf("uk" to "GB", "usa" to "US", "turkey" to "TR", "czech republic" to "CZ")); map
+    }
+    private val countryAttr=Regex("""tvg-country="([^"]*)"""" ,RegexOption.IGNORE_CASE)
+    private val idAttr=Regex("""tvg-id="([^"]*)"""" ,RegexOption.IGNORE_CASE)
+    private fun detectCountry(line:String,grp:String,fallback:String):String {
+        fun lookup(v:String):String?=countryLookup[v.trim().lowercase(Locale.ROOT)]
+        val explicit=countryAttr.find(line)?.groupValues?.get(1).orEmpty()
+        val matches=explicit.split(';',',','|').mapNotNull { lookup(it) }.distinct()
+        if(matches.size==1) return matches[0]
+        if(matches.size>1) return "ZZ"
+        val id=idAttr.find(line)?.groupValues?.get(1).orEmpty()
+        if(id.contains('.')) lookup(id.substringAfterLast('.'))?.let { return it }
+        val groups=grp.split(';','|').mapNotNull { lookup(it) }.distinct()
+        return if(groups.size==1) groups[0] else if(groups.size>1) "ZZ" else fallback
+    }
+    private fun importDb(bucket:String,reader:java.io.BufferedReader,base:String?,manualCountry:String?=null):Int {
+        val root=base?.let { URL(it) }
+        val fallback=if(bucket=="world") manualCountry ?: (root?.takeIf { it.host.equals("iptv-org.github.io",true) }?.path?.let { Regex("/iptv/countries/([a-zA-Z]{2})\\.m3u8?$").find(it)?.groupValues?.get(1)?.uppercase(Locale.ROOT) }?.takeIf { it in codes } ?: "ZZ") else "IPTV"
+        var country=fallback
         val gr=Regex("group-title=\"([^\"]*)\"",RegexOption.IGNORE_CASE)
         var name=""; var grp="Genel"; var first=true; var total=0L; var added=0; var count=0
         db.beginTransaction()
@@ -732,12 +764,17 @@ class MainActivity : Activity() {
                     if(base==null || added>0) error("HLS playlist")
                     if(insertDb(bucket,Channel("HLS Yayını",base,country,true))) { added++; count++ }; if(count>150000) throw ListLimit(); break
                 }
-                if(line.startsWith("#EXTINF:")) { name=line.substringAfterLast(',').trim(); grp=gr.find(line)?.groupValues?.get(1)?.ifBlank { "Genel" } ?: "Genel" }
+                if(line.startsWith("#EXTINF:")) { name=line.substringAfterLast(',').trim(); grp=gr.find(line)?.groupValues?.get(1)?.ifBlank { "Genel" } ?: "Genel"; country=if(bucket=="world" && manualCountry==null) detectCountry(line,grp,fallback) else fallback }
                 else if(!line.startsWith("#")) {
                     val u=try { if(root!=null) URL(root,line).toString() else line } catch(e:Exception) { line }
                     if(u.startsWith("https://") || u.startsWith("http://")) {
                         if(insertDb(bucket,Channel(name.ifBlank { "Kanal ${count+1}" },u,country,u.substringBefore('?').endsWith(".m3u8",true),grp))) { count++; added++; if(count>150000) throw ListLimit() }
-                    }; name=""; grp="Genel"
+                        else if(bucket=="world" && country in codes) {
+                            val values=android.content.ContentValues().apply { put("country",country) }
+                            if(manualCountry!=null) db.update("ch",values,"bucket=? AND url=?",arrayOf(bucket,u))
+                            else db.update("ch",values,"bucket=? AND url=? AND country=?",arrayOf(bucket,u,"ZZ"))
+                        }
+                    }; name=""; grp="Genel"; country=fallback
                 }
             }
             db.setTransactionSuccessful(); return added
