@@ -344,6 +344,57 @@ class MainActivity : Activity() {
         if(busy) return; busy=true
         Thread { val ok=try { storeFiles(items) } catch(e:Exception) { false }; runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { if(ok) { files.clear(); files.addAll(items); if(screen==null) render() } else toast("Kayıt başarısız") } } }.start()
     }
+    private val overlayHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var playbackOverlay: LinearLayout? = null
+    private var overlayTime: TextView? = null
+    private var overlayProgress: ProgressBar? = null
+    private fun hidePlaybackOverlay() {
+        overlayHandler.removeCallbacksAndMessages(null)
+        playbackOverlay?.let { (it.parent as? FrameLayout)?.removeView(it) }
+        playbackOverlay=null; overlayTime=null; overlayProgress=null
+    }
+    private fun playbackTime(ms:Long):String {
+        val seconds=ms.coerceAtLeast(0L)/1000L
+        return String.format(Locale.ROOT,"%02d:%02d:%02d",seconds/3600,seconds/60%60,seconds%60)
+    }
+    private fun showPlaybackOverlay(symbol:String,message:String) {
+        val f=screen ?: return
+        val p=player ?: return
+        hidePlaybackOverlay()
+        val movie=category==cinema
+        val box=LinearLayout(this).apply {
+            orientation=LinearLayout.VERTICAL; gravity=Gravity.CENTER
+            setPadding(dp(24),dp(12),dp(24),dp(12)); setBackgroundColor(0xD9101827.toInt())
+            isFocusable=false; isClickable=false
+        }
+        playbackOverlay=box
+        val icons=if(movie && p.isCurrentMediaItemSeekable) "⏪ 10 sn       $symbol       10 sn ⏩" else symbol
+        box.addView(text(icons).apply { textSize=28f; gravity=Gravity.CENTER })
+        box.addView(text(message).apply { textSize=17f; gravity=Gravity.CENTER })
+        if(movie) {
+            overlayProgress=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply { max=1000; isFocusable=false }
+            box.addView(overlayProgress,LinearLayout.LayoutParams(-1,dp(8)))
+            overlayTime=text("").apply { textSize=14f; gravity=Gravity.CENTER }
+            box.addView(overlayTime)
+        }
+        f.addView(box,FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM).apply { setMargins(dp(24),0,dp(24),dp(24)) })
+        val tick=object:Runnable {
+            override fun run() {
+                if(player!==p || playbackOverlay!==box) return
+                val duration=p.duration; val position=p.currentPosition.coerceAtLeast(0L)
+                overlayTime?.text=playbackTime(position)+" / "+if(duration>0) playbackTime(duration) else "--:--:--"
+                overlayProgress?.visibility=if(duration>0 && p.isCurrentMediaItemSeekable) View.VISIBLE else View.GONE
+                overlayProgress?.progress=if(duration>0) (position.toDouble()/duration*1000).toInt().coerceIn(0,1000) else 0
+                overlayHandler.postDelayed(this,250L)
+            }
+        }
+        if(movie) tick.run()
+        overlayHandler.postDelayed({ hidePlaybackOverlay() },3500L)
+    }
+    private fun togglePlayback(p:ExoPlayer) {
+        if(p.playWhenReady) { p.pause(); showPlaybackOverlay("⏸","Duraklatıldı") }
+        else { p.play(); showPlaybackOverlay("▶","Oynatılıyor") }
+    }
     private fun openVideo(i:Int,displayed:List<Channel>) {
         val a=displayed; if(i !in a.indices) return; closeVideo(); playing=a
         val f=FrameLayout(this).apply { setBackgroundColor(0xFF000000.toInt()); isFocusable=true; isFocusableInTouchMode=true }; screen=f
@@ -368,13 +419,13 @@ class MainActivity : Activity() {
         try { p.apply { setMediaItem(m.build()); if(category==cinema) { val pos=moviePrefs.getLong(c.url,0L); if(pos>0) seekTo(pos) }; prepare(); playWhenReady=true } } catch(e:Exception) { toast("Yayın açılamadı") }
     }
     private fun side() {
-        val f=screen ?: return; if(panel!=null) return
+        val f=screen ?: return; if(panel!=null) return; hidePlaybackOverlay()
         val p=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setBackgroundColor(0xEE192638.toInt()); setPadding(dp(8),dp(12),dp(8),dp(12)) }; panel=p
         f.addView(p,FrameLayout.LayoutParams(dp(300),-1,Gravity.START)); p.addView(text(if(category==iptv && source==Source.FILE) files.firstOrNull { it.id==selectedFile }?.name ?: "KANALLAR" else if(category==iptv) connections.firstOrNull { it.id==selectedConnection }?.name ?: source.title else "KANALLAR"))
         val lv=channelList(playing) { i->play(i) }; p.addView(lv,LinearLayout.LayoutParams(-1,0,1f)); lv.requestFocus(); lv.setSelection(current)
     }
     private fun hideSide() { panel?.let { (it.parent as? FrameLayout)?.removeView(it) }; panel=null; screen?.requestFocus() }
-    private fun closeVideo() { saveMoviePosition(); retryHandler.removeCallbacksAndMessages(null); hideSide(); player?.release(); player=null; screen?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }; screen=null; playing=emptyList(); confirmed=false }
+    private fun closeVideo() { hidePlaybackOverlay(); saveMoviePosition(); retryHandler.removeCallbacksAndMessages(null); hideSide(); player?.release(); player=null; screen?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }; screen=null; playing=emptyList(); confirmed=false }
     private fun saveTrial() {
         if(category!=trial && category!=iptvTrial) { toast("Kanal zaten listede"); return }
         val c=playing.getOrNull(current) ?: return
@@ -873,13 +924,15 @@ class MainActivity : Activity() {
             if(key in listOf(KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT,KeyEvent.KEYCODE_DPAD_UP,KeyEvent.KEYCODE_DPAD_DOWN,KeyEvent.KEYCODE_DPAD_CENTER,KeyEvent.KEYCODE_ENTER)) {
                 if(event.action==KeyEvent.ACTION_UP && !event.isCanceled) player?.let { p ->
                     when(key) {
-                        KeyEvent.KEYCODE_DPAD_CENTER,KeyEvent.KEYCODE_ENTER -> if(p.playWhenReady) p.pause() else p.play()
+                        KeyEvent.KEYCODE_DPAD_CENTER,KeyEvent.KEYCODE_ENTER -> togglePlayback(p)
                         KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT -> if(p.isCurrentMediaItemSeekable) {
                             val next=(p.currentPosition+if(key==KeyEvent.KEYCODE_DPAD_LEFT) -10000L else 10000L).coerceAtLeast(0L)
                             p.seekTo(if(p.duration>0) next.coerceAtMost(p.duration) else next)
-                        } else toast("Bu yayın sarılamıyor")
-                        KeyEvent.KEYCODE_DPAD_UP -> toast(playing.getOrNull(current)?.name ?: "Film")
-                        KeyEvent.KEYCODE_DPAD_DOWN -> toast("${p.currentPosition/60000} dk / ${if(p.duration>0) (p.duration/60000).toString() else "?"} dk")
+                            val back=key==KeyEvent.KEYCODE_DPAD_LEFT
+                            showPlaybackOverlay(if(back) "⏪" else "⏩",if(back) "10 saniye geri" else "10 saniye ileri")
+                        } else showPlaybackOverlay("ℹ","Bu yayın sarılamıyor")
+                        KeyEvent.KEYCODE_DPAD_UP -> showPlaybackOverlay(if(p.playWhenReady) "▶" else "⏸",playing.getOrNull(current)?.name ?: "Film")
+                        KeyEvent.KEYCODE_DPAD_DOWN -> showPlaybackOverlay(if(p.playWhenReady) "▶" else "⏸","Film süresi")
                     }
                 }
                 return true
@@ -887,7 +940,7 @@ class MainActivity : Activity() {
         }
         if(screen!=null) {
             val ok=event.keyCode==KeyEvent.KEYCODE_DPAD_CENTER || event.keyCode==KeyEvent.KEYCODE_ENTER
-            if(ok && panel==null) { if(event.action==KeyEvent.ACTION_UP && !event.isCanceled) { if(event.eventTime-event.downTime>=700) { saveTrial() } else player?.let { if(it.playWhenReady) it.pause() else it.play() } }; return true }
+            if(ok && panel==null) { if(event.action==KeyEvent.ACTION_UP && !event.isCanceled) { if(event.eventTime-event.downTime>=700) { saveTrial() } else player?.let { togglePlayback(it) } }; return true }
             if(event.action==KeyEvent.ACTION_DOWN) when(event.keyCode) { KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT -> { side(); return true }; KeyEvent.KEYCODE_BACK -> { if(panel!=null) hideSide() else { closeVideo(); render(); binding.sectionContainer.getChildAt(categories.indexOf(if(category==iptvTrial || category==trial) settings else category))?.requestFocus() }; return true } }
         }; if(screen==null && category==iptv && source==Source.FILE && selectedFile!=null && event.keyCode==KeyEvent.KEYCODE_BACK && event.action==KeyEvent.ACTION_DOWN) { selectedFile=null; renderRight(); right?.getChildAt(1)?.requestFocus(); return true }; return super.dispatchKeyEvent(event)
     }
