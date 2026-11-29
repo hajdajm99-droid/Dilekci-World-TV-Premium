@@ -25,6 +25,8 @@ class MainActivity : Activity() {
     private val docs = "🌿 Belgeseller"
     private val sports = "⚽ Spor"
     private var sportGroup: String? = null
+    private val news = "📰 Haber"
+    private var newsGroup: String? = null
     private fun isVod() = category==cinema || category==series || category==docs
     private fun vodBucket() = when(category) { series->"saved_series"; docs->"saved_docs"; else->"saved_movies" }
     private fun vodName() = when(category) { series->"Dizi"; docs->"Belgesel"; else->"Film" }
@@ -34,7 +36,7 @@ class MainActivity : Activity() {
     private val trial = "🧪 Dünya TV Deneme"
     private val iptv = "📡 IPTV"
     private val settings = "⚙️ Ayarlar"
-    private val permanentBuckets = linkedMapOf("🇹🇷 Türkiye" to "saved_tr", "🎬 Sinema" to "saved_movies", "📺 Diziler" to "saved_series", "🌿 Belgeseller" to "saved_docs", sports to "saved_sports", iptv to "saved_iptv")
+    private val permanentBuckets = linkedMapOf("🇹🇷 Türkiye" to "saved_tr", "🎬 Sinema" to "saved_movies", "📺 Diziler" to "saved_series", "🌿 Belgeseller" to "saved_docs", sports to "saved_sports", news to "saved_news", iptv to "saved_iptv")
     private val permanentIptvId = "sqlite-permanent-iptv"
     private fun isPermanentIptv() = source==Source.FILE && selectedFile==permanentIptvId
     private var group = "Tüm Kanallar"
@@ -144,7 +146,7 @@ class MainActivity : Activity() {
     }
     private fun text(s:String)=TextView(this).apply { text=s; textSize=19f; setTextColor(-1); setPadding(dp(8),dp(8),dp(8),dp(8)) }
     private fun item(s:String,size:Float=19f,action:()->Unit)=text(s).apply { textSize=size; isFocusable=true; isClickable=true; setBackgroundResource(R.drawable.nav_item_background); setOnClickListener { action() } }
-    private fun select(c:String) { closeVideo(); if(c==iptv && source==Source.FILE && selectedFile==null && bucketCount("saved_iptv")>0) { selectedFile=permanentIptvId; group="Tüm Kanallar" }; category=c; trialQuery=""; movieGroup=null; sportGroup=null; if(c==trial) trialCountry="ALL"; render(); if(c==trial && !trialRefreshed) loadTrials() }
+    private fun select(c:String) { closeVideo(); if(c==iptv && source==Source.FILE && selectedFile==null && bucketCount("saved_iptv")>0) { selectedFile=permanentIptvId; group="Tüm Kanallar" }; category=c; trialQuery=""; movieGroup=null; sportGroup=null; newsGroup=null; if(c==trial) trialCountry="ALL"; render(); if(c==trial && !trialRefreshed) loadTrials() }
     private fun render() {
         content?.let { (it.parent as? LinearLayout)?.removeView(it) }; content=null; right=null
         binding.sectionTitle.text=category; binding.contentTitle.text=category
@@ -185,6 +187,17 @@ class MainActivity : Activity() {
             left.addView(text("SPOR KATEGORİLERİ"))
             val groups=db.rawQuery("SELECT DISTINCT grp FROM ch WHERE bucket=?",arrayOf("saved_sports")).use { c -> mutableListOf<String>().apply { while(c.moveToNext()) add(c.getString(0)) } }
             groups.sortedWith(Collator.getInstance(tr)).forEach { g -> left.addView(item(g,16f) { sportGroup=g; trialQuery=""; renderRight() }) }
+        } else if(category==news) {
+            binding.contentDescription.text="${bucketCount("saved_news")} haber kanalı"
+            left.addView(item("Tüm Haber Kanalları",16f) { newsGroup=null; trialQuery=""; renderRight() })
+            left.addView(item("🔍 Kanal ara",16f) { searchTrial() })
+            left.addView(item("📂 Haber listesi yükle",16f) { pickFile(508) })
+            left.addView(item("M3U Haber URL",16f) { newsUrl() })
+            left.addView(item("Yayın adresini değiştir",16f) { chooseNewsEdit() })
+            left.addView(item("🗑️ Kanal sil",16f) { manageSavedCategory(news) })
+            left.addView(text("HABER KATEGORİLERİ"))
+            val groups=db.rawQuery("SELECT DISTINCT grp FROM ch WHERE bucket=?",arrayOf("saved_news")).use { c -> mutableListOf<String>().apply { while(c.moveToNext()) add(c.getString(0)) } }
+            groups.sortedWith(Collator.getInstance(tr)).forEach { g -> left.addView(item(g,16f) { newsGroup=g; trialQuery=""; renderRight() }) }
         } else if(isVod()) {
             binding.contentDescription.text="${bucketCount(vodBucket())} ${vodName().lowercase(tr)}"
             left.addView(item(vodAll(),16f) { movieGroup=null; trialQuery=""; renderRight() })
@@ -225,6 +238,7 @@ class MainActivity : Activity() {
     private fun active():List<Channel> = when(category) {
         cinema, series, docs -> dbList(vodBucket(),query=trialQuery,groupFilter=movieGroup)
         sports -> dbList("saved_sports",query=trialQuery,groupFilter=sportGroup)
+        news -> dbList("saved_news",query=trialQuery,groupFilter=newsGroup)
         iptvTrial -> dbList("iptv", query=trialQuery)
         trial -> dbList("world", query=trialQuery, countryFilter=if(trialQuery.isBlank() && trialCountry!="ALL") trialCountry else null, includeCache=true)
         iptv -> allIptv().let { if(group=="Tüm Kanallar") it else it.filter { c->c.group==group } }
@@ -245,7 +259,7 @@ class MainActivity : Activity() {
         setOnItemClickListener { _,_,i,_->action(i) }
     }
     private fun renderRight() {
-        val r=right ?: return; r.removeAllViews(); if(isVod()) { renderMovies(r); return }; r.addView(text(if(category==iptvTrial || (category==trial && trialQuery.isNotBlank())) "DENEME KANALLARI" else if(category==sports) sportGroup ?: "TÜM SPOR KANALLARI" else if(category==iptv || category in permanentBuckets) "KANAL LİSTESİ" else if(category==trial) { if(trialCountry=="ALL") "Tüm Kanallar" else countryName(trialCountry) } else countryName(country)))
+        val r=right ?: return; r.removeAllViews(); if(isVod()) { renderMovies(r); return }; r.addView(text(if(category==iptvTrial || (category==trial && trialQuery.isNotBlank())) "DENEME KANALLARI" else if(category==news) newsGroup ?: "TÜM HABER KANALLARI" else if(category==sports) sportGroup ?: "TÜM SPOR KANALLARI" else if(category==iptv || category in permanentBuckets) "KANAL LİSTESİ" else if(category==trial) { if(trialCountry=="ALL") "Tüm Kanallar" else countryName(trialCountry) } else countryName(country)))
         val a=active(); if(a.isEmpty()) r.addView(text("Henüz kanal bulunamadı."))
         else r.addView(channelList(a) { openVideo(it,a) },LinearLayout.LayoutParams(-1,0,1f))
     }
@@ -357,6 +371,39 @@ class MainActivity : Activity() {
             Thread {
                 val message=try { "${importRemotePlaylist(u,"saved_sports")} spor kanalı eklendi" } catch(ex:Exception) { connectionError(ex) }
                 runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { progress.dismiss(); select(sports); toast(message) } }
+            }.start()
+        }.setNegativeButton("İptal",null).show()
+    }
+    private fun chooseNewsEdit() {
+        if(busy) return
+        val a=active(); if(a.isEmpty()) { toast("Haber kanalı bulunamadı"); return }
+        val d=AlertDialog.Builder(this).setTitle("Haber kanalı seçin").setNegativeButton("İptal",null).create()
+        d.setView(channelList(a) { i ->
+            val c=a[i]; d.dismiss()
+            val e=input("Yeni izinli yayın adresi"); e.setText(c.url)
+            AlertDialog.Builder(this).setTitle(c.name).setView(e).setPositiveButton("Güncelle") { _,_ ->
+                val u=e.text.toString().trim()
+                val valid=try { val x=URL(u); x.host.isNotBlank() && x.protocol in listOf("http","https") } catch(ex:Exception) { false }
+                if(!valid) toast("Geçersiz adres")
+                else if(u!=c.url && !busy) {
+                    try {
+                        val v=android.content.ContentValues().apply { put("url",u); put("hls",if(u.substringBefore('?').endsWith(".m3u8",true)) 1 else 0) }
+                        if(db.update("ch",v,"bucket=? AND url=?",arrayOf("saved_news",c.url))==1) { toast("Adres güncellendi"); render() }
+                    } catch(ex:Exception) { toast("Adres güncellenemedi; eski kayıt korundu") }
+                }
+            }.setNegativeButton("İptal",null).show()
+        }); d.show()
+    }
+    private fun newsUrl() {
+        val e=input("İzinli M3U veya M3U8 URL")
+        AlertDialog.Builder(this).setTitle("Haber listesi ekle").setView(e).setPositiveButton("Yükle") { _,_ ->
+            val u=e.text.toString().trim()
+            if(busy || (!u.startsWith("https://") && !u.startsWith("http://"))) { toast("Geçerli URL girin veya işlemin bitmesini bekleyin"); return@setPositiveButton }
+            busy=true
+            val progress=AlertDialog.Builder(this).setMessage("Haber listesi yükleniyor...").setCancelable(false).create(); progress.show()
+            Thread {
+                val message=try { "${importRemotePlaylist(u,"saved_news")} haber kanalı eklendi" } catch(ex:Exception) { connectionError(ex) }
+                runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { progress.dismiss(); select(news); toast(message) } }
             }.start()
         }.setNegativeButton("İptal",null).show()
     }
@@ -506,9 +553,21 @@ class MainActivity : Activity() {
         val count=bucketCount(bucket)
         if(count==0) { toast("Bu kategoride kayıt yok"); return }
         AlertDialog.Builder(this).setTitle("$target • $count kanal")
-            .setItems(arrayOf("Tek kanal sil", "Tüm kayıtları sil")) { _,i ->
-                if(i==0) chooseSavedChannel(target) else confirmSavedDelete(target,null)
+            .setItems(if(target==sports || target==news) arrayOf("Tek kanal sil", "Tüm kayıtları sil", "Kategori bazında sil") else arrayOf("Tek kanal sil", "Tüm kayıtları sil")) { _,i ->
+                when(i) { 0 -> chooseSavedChannel(target); 1 -> confirmSavedDelete(target,null); 2 -> chooseSavedGroupDelete(target) }
             }.setNegativeButton("İptal",null).show()
+    }
+    private fun chooseSavedGroupDelete(target:String) {
+        if(busy || (target!=sports && target!=news)) return
+        val bucket=permanentBuckets.getValue(target)
+        val groups=db.rawQuery("SELECT DISTINCT grp FROM ch WHERE bucket=?",arrayOf(bucket)).use { c -> mutableListOf<String>().apply { while(c.moveToNext()) add(c.getString(0)) } }.sortedWith(Collator.getInstance(tr))
+        if(groups.isEmpty()) { toast("Kategori bulunamadı"); return }
+        AlertDialog.Builder(this).setTitle("Silinecek kategori").setItems(groups.toTypedArray()) { _,i ->
+            val g=groups[i]
+            val count=db.rawQuery("SELECT count(*) FROM ch WHERE bucket=? AND grp=?",arrayOf(bucket,g)).use { it.moveToFirst(); it.getInt(0) }
+            AlertDialog.Builder(this).setTitle("Silme onayı").setMessage("$target: $g grubundaki $count kanal silinsin mi? Diğer bölümler korunur.")
+                .setPositiveButton("Sil") { _,_ -> deleteSaved(target,null,g) }.setNegativeButton("İptal",null).show()
+        }.setNegativeButton("İptal",null).show()
     }
     private fun chooseSavedChannel(target:String) {
         if(busy) return
@@ -532,7 +591,7 @@ class MainActivity : Activity() {
             .setPositiveButton("Sil") { _,_ -> deleteSaved(target,channel) }
             .setNegativeButton("İptal",null).show()
     }
-    private fun deleteSaved(target:String,channel:Channel?) {
+    private fun deleteSaved(target:String,channel:Channel?,groupFilter:String?=null) {
         if(busy) return
         val bucket=permanentBuckets.getValue(target)
         busy=true
@@ -540,13 +599,14 @@ class MainActivity : Activity() {
         progress.show()
         Thread {
             val message=try {
-                val n=if(channel==null) db.delete("ch","bucket=?",arrayOf(bucket))
+                val n=if(groupFilter!=null) db.delete("ch","bucket=? AND grp=?",arrayOf(bucket,groupFilter))
+                    else if(channel==null) db.delete("ch","bucket=?",arrayOf(bucket))
                     else db.delete("ch","bucket=? AND url=?",arrayOf(bucket,channel.url))
                 "$n kanal silindi"
             } catch(e:Exception) { "Silme işlemi başarısız" }
             runOnUiThread {
                 busy=false
-                if(!isDestroyed && !isFinishing) { progress.dismiss(); toast(message); if(screen==null) render() }
+                if(!isDestroyed && !isFinishing) { progress.dismiss(); toast(message); if(category==sports) sportGroup=null; if(category==news) newsGroup=null; if(screen==null) render() }
             }
         }.start()
     }
@@ -898,16 +958,16 @@ class MainActivity : Activity() {
     }
     private fun pickFile(request:Int=501) { try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="*/*" },request) } catch(e:Exception) { toast("Dosya seçici bulunamadı") } }
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?) {
-        super.onActivityResult(requestCode,resultCode,data); if(requestCode !in 501..507) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy) { toast("Liste yükleniyor"); return }; busy=true
+        super.onActivityResult(requestCode,resultCode,data); if(requestCode !in 501..508) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy) { toast("Liste yükleniyor"); return }; busy=true
         val manualCountry=if(requestCode==502) pendingWorldCountry else null; pendingWorldCountry=null
         Thread { try { val filename=contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use { c -> if(c.moveToFirst()) c.getString(0) else null } ?: "M3U dosyası"
             if(requestCode==501) {
                 val a=contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { parse(it) } ?: error("Dosya okunamadı")
                 runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) saveFile(filename,a) }
             } else {
-                val key=when(requestCode) { 502->"world"; 504->"saved_movies"; 505->"saved_series"; 506->"saved_docs"; 507->"saved_sports"; else->"iptv" }
+                val key=when(requestCode) { 502->"world"; 504->"saved_movies"; 505->"saved_series"; 506->"saved_docs"; 507->"saved_sports"; 508->"saved_news"; else->"iptv" }
                 val n=contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { importDb(key,it,null,manualCountry) } ?: error("Dosya okunamadı")
-                runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { refreshDb(); select(when(requestCode) { 502->trial; 504->cinema; 505->series; 506->docs; 507->sports; else->iptvTrial }); toast("$n yeni kanal: $filename") } }
+                runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { refreshDb(); select(when(requestCode) { 502->trial; 504->cinema; 505->series; 506->docs; 507->sports; 508->news; else->iptvTrial }); toast("$n yeni kanal: $filename") } }
             } } catch(e:Exception) { runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) toast(connectionError(e)) } } }.start()
     }
     private fun loadFiles() {
