@@ -27,16 +27,20 @@ class MainActivity : Activity() {
     private var sportGroup: String? = null
     private val news = "📰 Haber"
     private var newsGroup: String? = null
+    private val favorites = "⭐ Favoriler"
+    private var favoriteGroup: String? = null
+    private fun playbackCategory() = if(category==favorites) playing.getOrNull(current)?.group ?: favorites else category
+    private fun playbackVod() = playbackCategory() in listOf(cinema,series,docs)
     private fun isVod() = category==cinema || category==series || category==docs
     private fun vodBucket() = when(category) { series->"saved_series"; docs->"saved_docs"; else->"saved_movies" }
     private fun vodName() = when(category) { series->"Dizi"; docs->"Belgesel"; else->"Film" }
     private fun vodAll() = when(category) { series->"Tüm Diziler"; docs->"Tüm Belgeseller"; else->"Tüm Filmler" }
-    private val moviePrefs get() = getSharedPreferences(when(category) { series->"series_resume_v1"; docs->"docs_resume_v1"; else->"movie_resume_v1" },MODE_PRIVATE)
+    private val moviePrefs get() = getSharedPreferences(when(playbackCategory()) { series->"series_resume_v1"; docs->"docs_resume_v1"; else->"movie_resume_v1" },MODE_PRIVATE)
     private val world = "🌍 Dünya TV"
     private val trial = "🧪 Dünya TV Deneme"
     private val iptv = "📡 IPTV"
     private val settings = "⚙️ Ayarlar"
-    private val permanentBuckets = linkedMapOf("🇹🇷 Türkiye" to "saved_tr", "🎬 Sinema" to "saved_movies", "📺 Diziler" to "saved_series", "🌿 Belgeseller" to "saved_docs", sports to "saved_sports", news to "saved_news", iptv to "saved_iptv")
+    private val permanentBuckets = linkedMapOf("🇹🇷 Türkiye" to "saved_tr", "🎬 Sinema" to "saved_movies", "📺 Diziler" to "saved_series", "🌿 Belgeseller" to "saved_docs", sports to "saved_sports", news to "saved_news", iptv to "saved_iptv", favorites to "saved_favorites")
     private val permanentIptvId = "sqlite-permanent-iptv"
     private fun isPermanentIptv() = source==Source.FILE && selectedFile==permanentIptvId
     private var group = "Tüm Kanallar"
@@ -146,7 +150,7 @@ class MainActivity : Activity() {
     }
     private fun text(s:String)=TextView(this).apply { text=s; textSize=19f; setTextColor(-1); setPadding(dp(8),dp(8),dp(8),dp(8)) }
     private fun item(s:String,size:Float=19f,action:()->Unit)=text(s).apply { textSize=size; isFocusable=true; isClickable=true; setBackgroundResource(R.drawable.nav_item_background); setOnClickListener { action() } }
-    private fun select(c:String) { closeVideo(); if(c==iptv && source==Source.FILE && selectedFile==null && bucketCount("saved_iptv")>0) { selectedFile=permanentIptvId; group="Tüm Kanallar" }; category=c; trialQuery=""; movieGroup=null; sportGroup=null; newsGroup=null; if(c==trial) trialCountry="ALL"; render(); if(c==trial && !trialRefreshed) loadTrials() }
+    private fun select(c:String) { closeVideo(); if(c==iptv && source==Source.FILE && selectedFile==null && bucketCount("saved_iptv")>0) { selectedFile=permanentIptvId; group="Tüm Kanallar" }; category=c; trialQuery=""; movieGroup=null; sportGroup=null; newsGroup=null; favoriteGroup=null; if(c==trial) trialCountry="ALL"; render(); if(c==trial && !trialRefreshed) loadTrials() }
     private fun render() {
         content?.let { (it.parent as? LinearLayout)?.removeView(it) }; content=null; right=null
         binding.sectionTitle.text=category; binding.contentTitle.text=category
@@ -176,6 +180,14 @@ class MainActivity : Activity() {
             left.addView(item("⚙️ Liste seç",16f) { select(settings) })
             left.addView(item("Kaydedilen IPTV Kanalları",16f) { source=Source.FILE; selectedFile=permanentIptvId; group="Tüm Kanallar"; render() })
             groups.forEach { g -> left.addView(item(g,16f) { group=g; renderRight() }) }
+        } else if(category==favorites) {
+            binding.contentDescription.text="${bucketCount("saved_favorites")} favori"
+            left.addView(item("Tüm Favoriler",16f) { favoriteGroup=null; trialQuery=""; renderRight() })
+            left.addView(item("🔍 Favori ara",16f) { searchTrial() })
+            left.addView(item("🗑️ Favori sil",16f) { manageSavedCategory(favorites) })
+            left.addView(text("KAYNAK KATEGORİLERİ"))
+            val groups=db.rawQuery("SELECT DISTINCT grp FROM ch WHERE bucket=?",arrayOf("saved_favorites")).use { c -> mutableListOf<String>().apply { while(c.moveToNext()) add(c.getString(0)) } }
+            groups.sortedWith(Collator.getInstance(tr)).forEach { g -> left.addView(item(g,16f) { favoriteGroup=g; trialQuery=""; renderRight() }) }
         } else if(category==sports) {
             binding.contentDescription.text="${bucketCount("saved_sports")} spor kanalı"
             left.addView(item("Tüm Spor Kanalları",16f) { sportGroup=null; trialQuery=""; renderRight() })
@@ -239,6 +251,7 @@ class MainActivity : Activity() {
         cinema, series, docs -> dbList(vodBucket(),query=trialQuery,groupFilter=movieGroup)
         sports -> dbList("saved_sports",query=trialQuery,groupFilter=sportGroup)
         news -> dbList("saved_news",query=trialQuery,groupFilter=newsGroup)
+        favorites -> dbList("saved_favorites",query=trialQuery,groupFilter=favoriteGroup)
         iptvTrial -> dbList("iptv", query=trialQuery)
         trial -> dbList("world", query=trialQuery, countryFilter=if(trialQuery.isBlank() && trialCountry!="ALL") trialCountry else null, includeCache=true)
         iptv -> allIptv().let { if(group=="Tüm Kanallar") it else it.filter { c->c.group==group } }
@@ -463,7 +476,7 @@ class MainActivity : Activity() {
         val f=screen ?: return
         val p=player ?: return
         hidePlaybackOverlay()
-        val movie=isVod()
+        val movie=playbackVod()
         val box=LinearLayout(this).apply {
             orientation=LinearLayout.VERTICAL; gravity=Gravity.CENTER
             setPadding(dp(24),dp(12),dp(24),dp(12)); setBackgroundColor(0xD9101827.toInt())
@@ -516,9 +529,9 @@ class MainActivity : Activity() {
         val c=playing.getOrNull(i) ?: return
         val p=player ?: return
         if(i==current && p.currentMediaItem?.localConfiguration?.uri?.toString()==c.url && p.playerError==null && p.playbackState!=Player.STATE_IDLE && p.playbackState!=Player.STATE_ENDED) { p.play(); return }
-        current=i; confirmed=false; retryCount=0; retryHandler.removeCallbacksAndMessages(null)
+        saveMoviePosition(); current=i; if(playbackVod() && panel!=null) hideSide(); confirmed=false; retryCount=0; retryHandler.removeCallbacksAndMessages(null)
         val m=MediaItem.Builder().setUri(c.url); if(c.hls) m.setMimeType(MimeTypes.APPLICATION_M3U8)
-        try { p.apply { setMediaItem(m.build()); if(isVod()) { val pos=moviePrefs.getLong(c.url,0L); if(pos>0) seekTo(pos) }; prepare(); playWhenReady=true } } catch(e:Exception) { toast("Yayın açılamadı") }
+        try { p.apply { setMediaItem(m.build()); if(playbackVod()) { val pos=moviePrefs.getLong(c.url,0L); if(pos>0) seekTo(pos) }; prepare(); playWhenReady=true } } catch(e:Exception) { toast("Yayın açılamadı") }
     }
     private fun side() {
         val f=screen ?: return; if(panel!=null) return; hidePlaybackOverlay()
@@ -529,15 +542,23 @@ class MainActivity : Activity() {
     private fun hideSide() { panel?.let { (it.parent as? FrameLayout)?.removeView(it) }; panel=null; screen?.requestFocus() }
     private fun closeVideo() { hidePlaybackOverlay(); saveMoviePosition(); retryHandler.removeCallbacksAndMessages(null); hideSide(); player?.release(); player=null; screen?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }; screen=null; playing=emptyList(); confirmed=false }
     private fun saveTrial() {
-        if(category!=trial && category!=iptvTrial) { toast("Kanal zaten listede"); return }
+        if(category==favorites) { toast("Kanal zaten Favoriler bölümünde"); return }
+        if(category!=trial && category!=iptvTrial) { offerFavorite(); return }
         val c=playing.getOrNull(current) ?: return
         if(!confirmed) { toast("Önce yayının açılmasını bekleyin"); return }
         val isWorld=category==trial
         if(isWorld) {
-            if(!c.url.startsWith("https://")) { toast("Dünya TV için HTTPS gerekli"); return }
-            chooseWorldCountry(c); return
+            AlertDialog.Builder(this).setTitle("Nereye kaydedilsin?").setItems(arrayOf(world,favorites)) { _,i ->
+                if(i==0) { if(c.url.startsWith("https://")) chooseWorldCountry(c) else toast("Dünya TV için HTTPS gerekli") } else offerFavorite()
+            }.setNegativeButton("İptal",null).show(); return
         }
         chooseDestination(c)
+    }
+    private fun offerFavorite() {
+        val c=playing.getOrNull(current) ?: return
+        val origin=category
+        AlertDialog.Builder(this).setTitle(favorites).setMessage("${c.name} Favorilere eklensin mi? Orijinal kayıt korunur.")
+            .setPositiveButton("Ekle") { _,_ -> savePermanent(favorites,c.copy(group=origin)) }.setNegativeButton("İptal",null).show()
     }
     private fun bucketCount(bucket:String):Int = db.rawQuery("SELECT count(*) FROM ch WHERE bucket=?",arrayOf(bucket)).use { it.moveToFirst(); it.getInt(0) }
     private fun chooseDeleteCategory() {
@@ -606,7 +627,7 @@ class MainActivity : Activity() {
             } catch(e:Exception) { "Silme işlemi başarısız" }
             runOnUiThread {
                 busy=false
-                if(!isDestroyed && !isFinishing) { progress.dismiss(); toast(message); if(category==sports) sportGroup=null; if(category==news) newsGroup=null; if(screen==null) render() }
+                if(!isDestroyed && !isFinishing) { progress.dismiss(); toast(message); if(category==sports) sportGroup=null; if(category==news) newsGroup=null; if(category==favorites) favoriteGroup=null; if(screen==null) render() }
             }
         }.start()
     }
@@ -619,7 +640,7 @@ class MainActivity : Activity() {
             val target=options[i]
             val description=if(channel==null) "$total deneme kanalı (arama filtresi uygulanmaz, tüm liste)" else channel.name
             AlertDialog.Builder(this).setTitle(target).setMessage("$description kaydedilsin mi? Yalnızca kullanım izniniz olan yayınları kaydedin. Toplu kayıtta yayınlar tek tek test edilmez.")
-                .setPositiveButton("Kaydet") { _,_ -> savePermanent(target,channel) }.setNegativeButton("İptal",null).show()
+                .setPositiveButton("Kaydet") { _,_ -> savePermanent(target,if(target==favorites) channel?.copy(group=iptvTrial) else channel) }.setNegativeButton("İptal",null).show()
         }.setNegativeButton("İptal",null).show()
     }
     private fun savePermanent(target:String,channel:Channel?) {
@@ -634,7 +655,8 @@ class MainActivity : Activity() {
                 try {
                     val before=bucketCount(bucket)
                     if(channel==null) {
-                        database.execSQL("INSERT OR IGNORE INTO ch(bucket,name,url,country,hls,grp) SELECT ?,name,url,country,hls,grp FROM ch WHERE bucket=? ORDER BY id",arrayOf<Any>(bucket,"iptv"))
+                        if(target==favorites) database.execSQL("INSERT OR IGNORE INTO ch(bucket,name,url,country,hls,grp) SELECT ?,name,url,country,hls,? FROM ch WHERE bucket=? ORDER BY id",arrayOf<Any>(bucket,iptvTrial,"iptv"))
+                        else database.execSQL("INSERT OR IGNORE INTO ch(bucket,name,url,country,hls,grp) SELECT ?,name,url,country,hls,grp FROM ch WHERE bucket=? ORDER BY id",arrayOf<Any>(bucket,"iptv"))
                     } else { insertDb(bucket,channel) }
                     val after=bucketCount(bucket)
                     if(after>150000) throw ListLimit()
@@ -1025,7 +1047,7 @@ class MainActivity : Activity() {
         } catch(e:Exception) { runOnUiThread { trialBusy=false; if(!isDestroyed && !isFinishing && category==trial) binding.contentDescription.text="Liste yüklenemedi. Tekrar seçin." } } }.start()
     }
     private fun saveMoviePosition() {
-        if(!isVod()) return
+        if(!playbackVod()) return
         val p=player ?: return
         val c=playing.getOrNull(current) ?: return
         if(!p.isCurrentMediaItemSeekable || p.duration<=0) return
@@ -1034,12 +1056,12 @@ class MainActivity : Activity() {
     }
     override fun onPause() { saveMoviePosition(); super.onPause() }
     override fun dispatchKeyEvent(event:KeyEvent):Boolean {
-        if(screen!=null && isVod()) {
+        if(screen!=null && playbackVod()) {
             val key=event.keyCode
             if(key in listOf(KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT,KeyEvent.KEYCODE_DPAD_UP,KeyEvent.KEYCODE_DPAD_DOWN,KeyEvent.KEYCODE_DPAD_CENTER,KeyEvent.KEYCODE_ENTER)) {
                 if(event.action==KeyEvent.ACTION_UP && !event.isCanceled) player?.let { p ->
                     when(key) {
-                        KeyEvent.KEYCODE_DPAD_CENTER,KeyEvent.KEYCODE_ENTER -> togglePlayback(p)
+                        KeyEvent.KEYCODE_DPAD_CENTER,KeyEvent.KEYCODE_ENTER -> if(event.eventTime-event.downTime>=700) saveTrial() else togglePlayback(p)
                         KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT -> if(p.isCurrentMediaItemSeekable) {
                             val next=(p.currentPosition+if(key==KeyEvent.KEYCODE_DPAD_LEFT) -10000L else 10000L).coerceAtLeast(0L)
                             p.seekTo(if(p.duration>0) next.coerceAtMost(p.duration) else next)
@@ -1047,7 +1069,7 @@ class MainActivity : Activity() {
                             showPlaybackOverlay(if(back) "⏪" else "⏩",if(back) "10 saniye geri" else "10 saniye ileri")
                         } else showPlaybackOverlay("ℹ","Bu yayın sarılamıyor")
                         KeyEvent.KEYCODE_DPAD_UP -> showPlaybackOverlay(if(p.playWhenReady) "▶" else "⏸",playing.getOrNull(current)?.name ?: vodName())
-                        KeyEvent.KEYCODE_DPAD_DOWN -> showPlaybackOverlay(if(p.playWhenReady) "▶" else "⏸","${vodName()} süresi")
+                        KeyEvent.KEYCODE_DPAD_DOWN -> showPlaybackOverlay(if(p.playWhenReady) "▶" else "⏸","${when(playbackCategory()) { series->"Dizi"; docs->"Belgesel"; else->"Film" }} süresi")
                     }
                 }
                 return true
