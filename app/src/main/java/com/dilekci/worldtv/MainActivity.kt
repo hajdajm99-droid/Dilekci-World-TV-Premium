@@ -21,7 +21,12 @@ class MainActivity : Activity() {
     private val posterCache = android.util.LruCache<String,android.graphics.Bitmap>(24)
     private val posterPool = java.util.concurrent.ThreadPoolExecutor(2,2,0L,java.util.concurrent.TimeUnit.MILLISECONDS,java.util.concurrent.ArrayBlockingQueue<Runnable>(32),java.util.concurrent.ThreadPoolExecutor.DiscardPolicy())
     private val cinema = "🎬 Sinema"
-    private val moviePrefs get() = getSharedPreferences("movie_resume_v1",MODE_PRIVATE)
+    private val series = "📺 Diziler"
+    private fun isVod() = category==cinema || category==series
+    private fun vodBucket() = if(category==series) "saved_series" else "saved_movies"
+    private fun vodName() = if(category==series) "Dizi" else "Film"
+    private fun vodAll() = if(category==series) "Tüm Diziler" else "Tüm Filmler"
+    private val moviePrefs get() = getSharedPreferences(if(category==series) "series_resume_v1" else "movie_resume_v1",MODE_PRIVATE)
     private val world = "🌍 Dünya TV"
     private val trial = "🧪 Dünya TV Deneme"
     private val iptv = "📡 IPTV"
@@ -166,15 +171,15 @@ class MainActivity : Activity() {
             left.addView(item("⚙️ Liste seç",16f) { select(settings) })
             left.addView(item("Kaydedilen IPTV Kanalları",16f) { source=Source.FILE; selectedFile=permanentIptvId; group="Tüm Kanallar"; render() })
             groups.forEach { g -> left.addView(item(g,16f) { group=g; renderRight() }) }
-        } else if(category==cinema) {
-            binding.contentDescription.text="${bucketCount("saved_movies")} film"
-            left.addView(item("Tüm Filmler",16f) { movieGroup=null; trialQuery=""; renderRight() })
-            left.addView(item("Film türleri",16f) { chooseMovieGroup() })
-            left.addView(item("Film adresini değiştir",16f) { chooseMovieEdit() })
-            left.addView(item("🔍 Film ara",16f) { searchTrial() })
-            left.addView(item("📂 Film listesi yükle",16f) { pickFile(504) })
-            left.addView(item("M3U Film URL",16f) { movieUrl() })
-            left.addView(item("Film sil",16f) { manageSavedCategory(cinema) })
+        } else if(isVod()) {
+            binding.contentDescription.text="${bucketCount(vodBucket())} ${vodName().lowercase(tr)}"
+            left.addView(item(vodAll(),16f) { movieGroup=null; trialQuery=""; renderRight() })
+            left.addView(item("${vodName()} türleri",16f) { chooseMovieGroup() })
+            left.addView(item("${vodName()} adresini değiştir",16f) { chooseMovieEdit() })
+            left.addView(item("🔍 ${vodName()} ara",16f) { searchTrial() })
+            left.addView(item("📂 ${vodName()} listesi yükle",16f) { pickFile(if(category==series) 505 else 504) })
+            left.addView(item("M3U ${vodName()} URL",16f) { movieUrl() })
+            left.addView(item("${vodName()} sil",16f) { manageSavedCategory(category) })
         } else if(category in permanentBuckets) {
             binding.contentDescription.text="${bucketCount(permanentBuckets.getValue(category))} kanal"
             left.addView(item("Tüm Kanallar",16f) { trialQuery=""; renderRight() })
@@ -204,7 +209,7 @@ class MainActivity : Activity() {
     }
     private fun allIptv():List<Channel> = if(isPermanentIptv()) dbList("saved_iptv") else if(source==Source.FILE) files.firstOrNull { it.id==selectedFile }?.channels ?: emptyList() else connections.firstOrNull { it.id==selectedConnection && it.source==source }?.channels ?: emptyList()
     private fun active():List<Channel> = when(category) {
-        cinema -> dbList("saved_movies",query=trialQuery,groupFilter=movieGroup)
+        cinema, series -> dbList(vodBucket(),query=trialQuery,groupFilter=movieGroup)
         iptvTrial -> dbList("iptv", query=trialQuery)
         trial -> dbList("world", query=trialQuery, countryFilter=if(trialQuery.isBlank() && trialCountry!="ALL") trialCountry else null, includeCache=true)
         iptv -> allIptv().let { if(group=="Tüm Kanallar") it else it.filter { c->c.group==group } }
@@ -225,14 +230,14 @@ class MainActivity : Activity() {
         setOnItemClickListener { _,_,i,_->action(i) }
     }
     private fun renderRight() {
-        val r=right ?: return; r.removeAllViews(); if(category==cinema) { renderMovies(r); return }; r.addView(text(if(category==iptvTrial || (category==trial && trialQuery.isNotBlank())) "DENEME KANALLARI" else if(category==iptv || category in permanentBuckets) "KANAL LİSTESİ" else if(category==trial) { if(trialCountry=="ALL") "Tüm Kanallar" else countryName(trialCountry) } else countryName(country)))
+        val r=right ?: return; r.removeAllViews(); if(isVod()) { renderMovies(r); return }; r.addView(text(if(category==iptvTrial || (category==trial && trialQuery.isNotBlank())) "DENEME KANALLARI" else if(category==iptv || category in permanentBuckets) "KANAL LİSTESİ" else if(category==trial) { if(trialCountry=="ALL") "Tüm Kanallar" else countryName(trialCountry) } else countryName(country)))
         val a=active(); if(a.isEmpty()) r.addView(text("Henüz kanal bulunamadı."))
         else r.addView(channelList(a) { openVideo(it,a) },LinearLayout.LayoutParams(-1,0,1f))
     }
     private fun renderMovies(r:LinearLayout) {
         val a=active()
-        r.addView(text("FİLMLER • ${a.size}"))
-        if(a.isEmpty()) { r.addView(text("Henüz film yok. İzinli film listenizi ekleyin.")); return }
+        r.addView(text("${if(category==series) "DİZİLER" else "FİLMLER"} • ${a.size}"))
+        if(a.isEmpty()) { r.addView(text("Henüz kayıt yok. İzinli listenizi ekleyin.")); return }
         val grid=GridView(this).apply {
             numColumns=3; horizontalSpacing=dp(8); verticalSpacing=dp(8); stretchMode=GridView.STRETCH_COLUMN_WIDTH
             adapter=object:BaseAdapter() {
@@ -256,18 +261,18 @@ class MainActivity : Activity() {
         r.addView(grid,LinearLayout.LayoutParams(-1,0,1f))
     }
     private fun chooseMovieGroup() {
-        val groups=db.rawQuery("SELECT DISTINCT grp FROM ch WHERE bucket=? ORDER BY grp",arrayOf("saved_movies")).use { c -> mutableListOf<String>().apply { while(c.moveToNext()) add(c.getString(0)) } }
-        val options=listOf("Tüm Filmler")+groups
-        AlertDialog.Builder(this).setTitle("Film türleri").setItems(options.toTypedArray()) { _,i -> movieGroup=if(i==0) null else groups[i-1]; renderRight() }.show()
+        val groups=db.rawQuery("SELECT DISTINCT grp FROM ch WHERE bucket=? ORDER BY grp",arrayOf(vodBucket())).use { c -> mutableListOf<String>().apply { while(c.moveToNext()) add(c.getString(0)) } }
+        val options=listOf(vodAll())+groups
+        AlertDialog.Builder(this).setTitle("${vodName()} türleri").setItems(options.toTypedArray()) { _,i -> movieGroup=if(i==0) null else groups[i-1]; renderRight() }.show()
     }
     private fun chooseMovieEdit() {
         if(busy) return
-        val a=dbList("saved_movies"); if(a.isEmpty()) { toast("Film yok"); return }
-        val d=AlertDialog.Builder(this).setTitle("Film seçin").setNegativeButton("İptal",null).create()
+        val a=dbList(vodBucket()); if(a.isEmpty()) { toast("${vodName()} yok"); return }
+        val d=AlertDialog.Builder(this).setTitle("${vodName()} seçin").setNegativeButton("İptal",null).create()
         d.setView(channelList(a) { i -> d.dismiss(); editMovie(a[i]) }); d.show()
     }
     private fun editMovie(c:Channel) {
-        val e=input("Yeni izinli film adresi"); e.setText(c.url)
+        val e=input("Yeni izinli ${vodName()} adresi"); e.setText(c.url)
         AlertDialog.Builder(this).setTitle(c.name).setView(e).setPositiveButton("Güncelle") { _,_ ->
             val u=e.text.toString().trim()
             val valid=try { val x=URL(u); x.host.isNotBlank() && x.protocol in listOf("http","https") } catch(ex:Exception) { false }
@@ -275,12 +280,13 @@ class MainActivity : Activity() {
             if(u==c.url) return@setPositiveButton
             try {
                 val v=android.content.ContentValues().apply { put("url",u); put("hls",if(u.substringBefore('?').endsWith(".m3u8",true)) 1 else 0) }
-                if(db.update("ch",v,"bucket=? AND url=?",arrayOf("saved_movies",c.url))==1) { toast("Adres güncellendi"); render() }
+                if(db.update("ch",v,"bucket=? AND url=?",arrayOf(vodBucket(),c.url))==1) { toast("Adres güncellendi"); render() }
             } catch(ex:Exception) { toast("Adres güncellenemedi; eski kayıt korundu") }
         }.setNegativeButton("İptal",null).show()
     }
     private fun loadPoster(img:ImageView,filmUrl:String) {
-        val u=db.rawQuery("SELECT image FROM movie_posters WHERE url=?",arrayOf(filmUrl)).use { if(it.moveToFirst()) it.getString(0) else null }; img.tag=u
+        val table=if(category==series) "series_posters" else "movie_posters"
+        val u=db.rawQuery("SELECT image FROM $table WHERE url=?",arrayOf(filmUrl)).use { if(it.moveToFirst()) it.getString(0) else null }; img.tag=u
         img.setImageResource(android.R.drawable.ic_media_play)
         if(u==null || !u.startsWith("https://")) return
         posterCache.get(u)?.let { img.setImageBitmap(it); return }
@@ -307,15 +313,16 @@ class MainActivity : Activity() {
         }
     }
     private fun movieUrl() {
-        val e=input("İzinli M3U film listesi URL")
-        AlertDialog.Builder(this).setTitle("Film listesi ekle").setView(e).setPositiveButton("Yükle") { _,_ ->
+        val e=input("İzinli M3U ${vodName()} listesi URL")
+        AlertDialog.Builder(this).setTitle("${vodName()} listesi ekle").setView(e).setPositiveButton("Yükle") { _,_ ->
             val u=e.text.toString().trim()
             if(busy || !u.startsWith("https://") && !u.startsWith("http://")) { toast("Geçerli URL girin veya işlemin bitmesini bekleyin"); return@setPositiveButton }
+            val target=category; val bucket=vodBucket(); val label=vodName()
             busy=true
-            val progress=AlertDialog.Builder(this).setMessage("Filmler yükleniyor...").setCancelable(false).create(); progress.show()
+            val progress=AlertDialog.Builder(this).setMessage("${vodName()} listesi yükleniyor...").setCancelable(false).create(); progress.show()
             Thread {
-                val message=try { "${importRemotePlaylist(u,"saved_movies")} film eklendi" } catch(ex:Exception) { connectionError(ex) }
-                runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { progress.dismiss(); select(cinema); toast(message) } }
+                val message=try { "${importRemotePlaylist(u,bucket)} $label eklendi" } catch(ex:Exception) { connectionError(ex) }
+                runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { progress.dismiss(); select(target); toast(message) } }
             }.start()
         }.setNegativeButton("İptal",null).show()
     }
@@ -361,7 +368,7 @@ class MainActivity : Activity() {
         val f=screen ?: return
         val p=player ?: return
         hidePlaybackOverlay()
-        val movie=category==cinema
+        val movie=isVod()
         val box=LinearLayout(this).apply {
             orientation=LinearLayout.VERTICAL; gravity=Gravity.CENTER
             setPadding(dp(24),dp(12),dp(24),dp(12)); setBackgroundColor(0xD9101827.toInt())
@@ -416,7 +423,7 @@ class MainActivity : Activity() {
         if(i==current && p.currentMediaItem?.localConfiguration?.uri?.toString()==c.url && p.playerError==null && p.playbackState!=Player.STATE_IDLE && p.playbackState!=Player.STATE_ENDED) { p.play(); return }
         current=i; confirmed=false; retryCount=0; retryHandler.removeCallbacksAndMessages(null)
         val m=MediaItem.Builder().setUri(c.url); if(c.hls) m.setMimeType(MimeTypes.APPLICATION_M3U8)
-        try { p.apply { setMediaItem(m.build()); if(category==cinema) { val pos=moviePrefs.getLong(c.url,0L); if(pos>0) seekTo(pos) }; prepare(); playWhenReady=true } } catch(e:Exception) { toast("Yayın açılamadı") }
+        try { p.apply { setMediaItem(m.build()); if(isVod()) { val pos=moviePrefs.getLong(c.url,0L); if(pos>0) seekTo(pos) }; prepare(); playWhenReady=true } } catch(e:Exception) { toast("Yayın açılamadı") }
     }
     private fun side() {
         val f=screen ?: return; if(panel!=null) return; hidePlaybackOverlay()
@@ -843,16 +850,16 @@ class MainActivity : Activity() {
     }
     private fun pickFile(request:Int=501) { try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="*/*" },request) } catch(e:Exception) { toast("Dosya seçici bulunamadı") } }
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?) {
-        super.onActivityResult(requestCode,resultCode,data); if(requestCode !in 501..504) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy) { toast("Liste yükleniyor"); return }; busy=true
+        super.onActivityResult(requestCode,resultCode,data); if(requestCode !in 501..505) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy) { toast("Liste yükleniyor"); return }; busy=true
         val manualCountry=if(requestCode==502) pendingWorldCountry else null; pendingWorldCountry=null
         Thread { try { val filename=contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use { c -> if(c.moveToFirst()) c.getString(0) else null } ?: "M3U dosyası"
             if(requestCode==501) {
                 val a=contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { parse(it) } ?: error("Dosya okunamadı")
                 runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) saveFile(filename,a) }
             } else {
-                val key=when(requestCode) { 502->"world"; 504->"saved_movies"; else->"iptv" }
+                val key=when(requestCode) { 502->"world"; 504->"saved_movies"; 505->"saved_series"; else->"iptv" }
                 val n=contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { importDb(key,it,null,manualCountry) } ?: error("Dosya okunamadı")
-                runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { refreshDb(); select(when(requestCode) { 502->trial; 504->cinema; else->iptvTrial }); toast("$n yeni kanal: $filename") } }
+                runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { refreshDb(); select(when(requestCode) { 502->trial; 504->cinema; 505->series; else->iptvTrial }); toast("$n yeni kanal: $filename") } }
             } } catch(e:Exception) { runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) toast(connectionError(e)) } } }.start()
     }
     private fun loadFiles() {
@@ -910,7 +917,7 @@ class MainActivity : Activity() {
         } catch(e:Exception) { runOnUiThread { trialBusy=false; if(!isDestroyed && !isFinishing && category==trial) binding.contentDescription.text="Liste yüklenemedi. Tekrar seçin." } } }.start()
     }
     private fun saveMoviePosition() {
-        if(category!=cinema) return
+        if(!isVod()) return
         val p=player ?: return
         val c=playing.getOrNull(current) ?: return
         if(!p.isCurrentMediaItemSeekable || p.duration<=0) return
@@ -919,7 +926,7 @@ class MainActivity : Activity() {
     }
     override fun onPause() { saveMoviePosition(); super.onPause() }
     override fun dispatchKeyEvent(event:KeyEvent):Boolean {
-        if(screen!=null && category==cinema) {
+        if(screen!=null && isVod()) {
             val key=event.keyCode
             if(key in listOf(KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT,KeyEvent.KEYCODE_DPAD_UP,KeyEvent.KEYCODE_DPAD_DOWN,KeyEvent.KEYCODE_DPAD_CENTER,KeyEvent.KEYCODE_ENTER)) {
                 if(event.action==KeyEvent.ACTION_UP && !event.isCanceled) player?.let { p ->
@@ -931,8 +938,8 @@ class MainActivity : Activity() {
                             val back=key==KeyEvent.KEYCODE_DPAD_LEFT
                             showPlaybackOverlay(if(back) "⏪" else "⏩",if(back) "10 saniye geri" else "10 saniye ileri")
                         } else showPlaybackOverlay("ℹ","Bu yayın sarılamıyor")
-                        KeyEvent.KEYCODE_DPAD_UP -> showPlaybackOverlay(if(p.playWhenReady) "▶" else "⏸",playing.getOrNull(current)?.name ?: "Film")
-                        KeyEvent.KEYCODE_DPAD_DOWN -> showPlaybackOverlay(if(p.playWhenReady) "▶" else "⏸","Film süresi")
+                        KeyEvent.KEYCODE_DPAD_UP -> showPlaybackOverlay(if(p.playWhenReady) "▶" else "⏸",playing.getOrNull(current)?.name ?: vodName())
+                        KeyEvent.KEYCODE_DPAD_DOWN -> showPlaybackOverlay(if(p.playWhenReady) "▶" else "⏸","${vodName()} süresi")
                     }
                 }
                 return true
@@ -957,7 +964,7 @@ class MainActivity : Activity() {
         }
     }
     private val db get() = dbHelper.writableDatabase
-    private fun initMoviePosters() { db.execSQL("CREATE TABLE IF NOT EXISTS movie_posters(url TEXT PRIMARY KEY,image TEXT NOT NULL)") }
+    private fun initMoviePosters() { db.execSQL("CREATE TABLE IF NOT EXISTS movie_posters(url TEXT PRIMARY KEY,image TEXT NOT NULL)"); db.execSQL("CREATE TABLE IF NOT EXISTS series_posters(url TEXT PRIMARY KEY,image TEXT NOT NULL)") }
     private fun insertDb(bucket:String,c:Channel):Boolean {
         val v=android.content.ContentValues().apply { put("bucket",bucket); put("name",c.name); put("url",c.url); put("country",c.country); put("hls",if(c.hls) 1 else 0); put("grp",c.group) }
         return db.insertWithOnConflict("ch",null,v,android.database.sqlite.SQLiteDatabase.CONFLICT_IGNORE)!=-1L
@@ -1042,7 +1049,7 @@ class MainActivity : Activity() {
                     if(base==null || added>0) error("HLS playlist")
                     if(insertDb(bucket,Channel("HLS Yayını",base,country,true))) { added++; count++ }; if(count>150000) throw ListLimit(); break
                 }
-                if(line.startsWith("#EXTINF:")) { logo=if(bucket=="saved_movies") logoAttr.find(line)?.groupValues?.get(1).orEmpty() else ""; name=line.substringAfterLast(',').trim(); grp=gr.find(line)?.groupValues?.get(1)?.ifBlank { "Genel" } ?: "Genel"; country=if(bucket=="world" && manualCountry==null) detectCountry(line,grp,fallback) else fallback }
+                if(line.startsWith("#EXTINF:")) { logo=if(bucket in listOf("saved_movies","saved_series")) logoAttr.find(line)?.groupValues?.get(1).orEmpty() else ""; name=line.substringAfterLast(',').trim(); grp=gr.find(line)?.groupValues?.get(1)?.ifBlank { "Genel" } ?: "Genel"; country=if(bucket=="world" && manualCountry==null) detectCountry(line,grp,fallback) else fallback }
                 else if(!line.startsWith("#")) {
                     val u=try { if(root!=null) URL(root,line).toString() else line } catch(e:Exception) { line }
                     if(u.startsWith("https://") || u.startsWith("http://")) {
@@ -1052,7 +1059,7 @@ class MainActivity : Activity() {
                             if(manualCountry!=null) db.update("ch",values,"bucket=? AND url=?",arrayOf(bucket,u))
                             else db.update("ch",values,"bucket=? AND url=? AND country=?",arrayOf(bucket,u,"ZZ"))
                         }
-                        if(bucket=="saved_movies" && logo.startsWith("https://")) db.execSQL("INSERT OR REPLACE INTO movie_posters(url,image) VALUES(?,?)",arrayOf<Any>(u,logo))
+                        if(bucket in listOf("saved_movies","saved_series") && logo.startsWith("https://")) { val table=if(bucket=="saved_series") "series_posters" else "movie_posters"; db.execSQL("INSERT OR REPLACE INTO $table(url,image) VALUES(?,?)",arrayOf<Any>(u,logo)) }
                     }; name=""; grp="Genel"; country=fallback; logo=""
                 }
             }
