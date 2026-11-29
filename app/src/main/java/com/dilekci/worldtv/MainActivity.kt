@@ -17,6 +17,8 @@ import java.util.Locale
 
 class MainActivity : Activity() {
     private lateinit var binding: ActivityMainBinding
+    private val cinema = "🎬 Sinema"
+    private val moviePrefs get() = getSharedPreferences("movie_resume_v1",MODE_PRIVATE)
     private val world = "🌍 Dünya TV"
     private val trial = "🧪 Dünya TV Deneme"
     private val iptv = "📡 IPTV"
@@ -160,6 +162,13 @@ class MainActivity : Activity() {
             left.addView(item("⚙️ Liste seç",16f) { select(settings) })
             left.addView(item("Kaydedilen IPTV Kanalları",16f) { source=Source.FILE; selectedFile=permanentIptvId; group="Tüm Kanallar"; render() })
             groups.forEach { g -> left.addView(item(g,16f) { group=g; renderRight() }) }
+        } else if(category==cinema) {
+            binding.contentDescription.text="${bucketCount("saved_movies")} film"
+            left.addView(item("Tüm Filmler",16f) { trialQuery=""; renderRight() })
+            left.addView(item("🔍 Film ara",16f) { searchTrial() })
+            left.addView(item("📂 Film listesi yükle",16f) { pickFile(504) })
+            left.addView(item("M3U Film URL",16f) { movieUrl() })
+            left.addView(item("Film sil",16f) { manageSavedCategory(cinema) })
         } else if(category in permanentBuckets) {
             binding.contentDescription.text="${bucketCount(permanentBuckets.getValue(category))} kanal"
             left.addView(item("Tüm Kanallar",16f) { trialQuery=""; renderRight() })
@@ -209,9 +218,44 @@ class MainActivity : Activity() {
         setOnItemClickListener { _,_,i,_->action(i) }
     }
     private fun renderRight() {
-        val r=right ?: return; r.removeAllViews(); r.addView(text(if(category==iptvTrial || (category==trial && trialQuery.isNotBlank())) "DENEME KANALLARI" else if(category==iptv || category in permanentBuckets) "KANAL LİSTESİ" else if(category==trial) { if(trialCountry=="ALL") "Tüm Kanallar" else countryName(trialCountry) } else countryName(country)))
+        val r=right ?: return; r.removeAllViews(); if(category==cinema) { renderMovies(r); return }; r.addView(text(if(category==iptvTrial || (category==trial && trialQuery.isNotBlank())) "DENEME KANALLARI" else if(category==iptv || category in permanentBuckets) "KANAL LİSTESİ" else if(category==trial) { if(trialCountry=="ALL") "Tüm Kanallar" else countryName(trialCountry) } else countryName(country)))
         val a=active(); if(a.isEmpty()) r.addView(text("Henüz kanal bulunamadı."))
         else r.addView(channelList(a) { openVideo(it,a) },LinearLayout.LayoutParams(-1,0,1f))
+    }
+    private fun renderMovies(r:LinearLayout) {
+        val a=active()
+        r.addView(text("FİLMLER • ${a.size}"))
+        if(a.isEmpty()) { r.addView(text("Henüz film yok. İzinli film listenizi ekleyin.")); return }
+        val grid=GridView(this).apply {
+            numColumns=3; horizontalSpacing=dp(8); verticalSpacing=dp(8); stretchMode=GridView.STRETCH_COLUMN_WIDTH
+            adapter=object:BaseAdapter() {
+                override fun getCount()=a.size
+                override fun getItem(position:Int)=a[position]
+                override fun getItemId(position:Int)=position.toLong()
+                override fun getView(position:Int,convertView:View?,parent:ViewGroup?):View {
+                    val v=convertView as? TextView ?: this@MainActivity.text("").apply {
+                        layoutParams=AbsListView.LayoutParams(-1,dp(145)); gravity=Gravity.CENTER
+                        maxLines=4; textSize=15f; setBackgroundResource(R.drawable.nav_item_background)
+                    }
+                    v.text="🎬\n${a[position].name}"; return v
+                }
+            }
+            setOnItemClickListener { _,_,i,_->openVideo(i,a) }
+        }
+        r.addView(grid,LinearLayout.LayoutParams(-1,0,1f))
+    }
+    private fun movieUrl() {
+        val e=input("İzinli M3U film listesi URL")
+        AlertDialog.Builder(this).setTitle("Film listesi ekle").setView(e).setPositiveButton("Yükle") { _,_ ->
+            val u=e.text.toString().trim()
+            if(busy || !u.startsWith("https://") && !u.startsWith("http://")) { toast("Geçerli URL girin veya işlemin bitmesini bekleyin"); return@setPositiveButton }
+            busy=true
+            val progress=AlertDialog.Builder(this).setMessage("Filmler yükleniyor...").setCancelable(false).create(); progress.show()
+            Thread {
+                val message=try { "${importRemotePlaylist(u,"saved_movies")} film eklendi" } catch(ex:Exception) { connectionError(ex) }
+                runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { progress.dismiss(); select(cinema); toast(message) } }
+            }.start()
+        }.setNegativeButton("İptal",null).show()
     }
     private fun renderSettings(row:LinearLayout) {
         binding.contentTitle.text="IPTV BAĞLANTI AYARLARI"; binding.contentDescription.text="Yüklenen listeleri yönet"
@@ -259,7 +303,7 @@ class MainActivity : Activity() {
         if(i==current && p.currentMediaItem?.localConfiguration?.uri?.toString()==c.url && p.playerError==null && p.playbackState!=Player.STATE_IDLE && p.playbackState!=Player.STATE_ENDED) { p.play(); return }
         current=i; confirmed=false; retryCount=0; retryHandler.removeCallbacksAndMessages(null)
         val m=MediaItem.Builder().setUri(c.url); if(c.hls) m.setMimeType(MimeTypes.APPLICATION_M3U8)
-        try { p.apply { setMediaItem(m.build()); prepare(); playWhenReady=true } } catch(e:Exception) { toast("Yayın açılamadı") }
+        try { p.apply { setMediaItem(m.build()); if(category==cinema) { val pos=moviePrefs.getLong(c.url,0L); if(pos>0) seekTo(pos) }; prepare(); playWhenReady=true } } catch(e:Exception) { toast("Yayın açılamadı") }
     }
     private fun side() {
         val f=screen ?: return; if(panel!=null) return
@@ -268,7 +312,7 @@ class MainActivity : Activity() {
         val lv=channelList(playing) { i->play(i) }; p.addView(lv,LinearLayout.LayoutParams(-1,0,1f)); lv.requestFocus(); lv.setSelection(current)
     }
     private fun hideSide() { panel?.let { (it.parent as? FrameLayout)?.removeView(it) }; panel=null; screen?.requestFocus() }
-    private fun closeVideo() { retryHandler.removeCallbacksAndMessages(null); hideSide(); player?.release(); player=null; screen?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }; screen=null; playing=emptyList(); confirmed=false }
+    private fun closeVideo() { saveMoviePosition(); retryHandler.removeCallbacksAndMessages(null); hideSide(); player?.release(); player=null; screen?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }; screen=null; playing=emptyList(); confirmed=false }
     private fun saveTrial() {
         if(category!=trial && category!=iptvTrial) { toast("Kanal zaten listede"); return }
         val c=playing.getOrNull(current) ?: return
@@ -686,16 +730,16 @@ class MainActivity : Activity() {
     }
     private fun pickFile(request:Int=501) { try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="*/*" },request) } catch(e:Exception) { toast("Dosya seçici bulunamadı") } }
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?) {
-        super.onActivityResult(requestCode,resultCode,data); if(requestCode !in 501..503) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy) { toast("Liste yükleniyor"); return }; busy=true
+        super.onActivityResult(requestCode,resultCode,data); if(requestCode !in 501..504) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy) { toast("Liste yükleniyor"); return }; busy=true
         val manualCountry=if(requestCode==502) pendingWorldCountry else null; pendingWorldCountry=null
         Thread { try { val filename=contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use { c -> if(c.moveToFirst()) c.getString(0) else null } ?: "M3U dosyası"
             if(requestCode==501) {
                 val a=contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { parse(it) } ?: error("Dosya okunamadı")
                 runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) saveFile(filename,a) }
             } else {
-                val key=if(requestCode==502) "world" else "iptv"
+                val key=when(requestCode) { 502->"world"; 504->"saved_movies"; else->"iptv" }
                 val n=contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { importDb(key,it,null,manualCountry) } ?: error("Dosya okunamadı")
-                runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { refreshDb(); select(if(requestCode==502) trial else iptvTrial); toast("$n yeni kanal: $filename") } }
+                runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { refreshDb(); select(when(requestCode) { 502->trial; 504->cinema; else->iptvTrial }); toast("$n yeni kanal: $filename") } }
             } } catch(e:Exception) { runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) toast(connectionError(e)) } } }.start()
     }
     private fun loadFiles() {
@@ -752,7 +796,33 @@ class MainActivity : Activity() {
             runOnUiThread { trialBusy=false; if(!isDestroyed && !isFinishing) { if(fresh.isNotEmpty()) { trials.clear(); trials.addAll(fresh); if(screen==null) syncCache(); trialRefreshed=true }; if(category==trial && screen==null) render() } }
         } catch(e:Exception) { runOnUiThread { trialBusy=false; if(!isDestroyed && !isFinishing && category==trial) binding.contentDescription.text="Liste yüklenemedi. Tekrar seçin." } } }.start()
     }
+    private fun saveMoviePosition() {
+        if(category!=cinema) return
+        val p=player ?: return
+        val c=playing.getOrNull(current) ?: return
+        if(!p.isCurrentMediaItemSeekable || p.duration<=0) return
+        val pos=if(p.playbackState==Player.STATE_ENDED || p.duration-p.currentPosition<5000) 0L else p.currentPosition
+        moviePrefs.edit().putLong(c.url,pos).apply()
+    }
+    override fun onPause() { saveMoviePosition(); super.onPause() }
     override fun dispatchKeyEvent(event:KeyEvent):Boolean {
+        if(screen!=null && category==cinema) {
+            val key=event.keyCode
+            if(key in listOf(KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT,KeyEvent.KEYCODE_DPAD_UP,KeyEvent.KEYCODE_DPAD_DOWN,KeyEvent.KEYCODE_DPAD_CENTER,KeyEvent.KEYCODE_ENTER)) {
+                if(event.action==KeyEvent.ACTION_UP && !event.isCanceled) player?.let { p ->
+                    when(key) {
+                        KeyEvent.KEYCODE_DPAD_CENTER,KeyEvent.KEYCODE_ENTER -> if(p.playWhenReady) p.pause() else p.play()
+                        KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT -> if(p.isCurrentMediaItemSeekable) {
+                            val next=(p.currentPosition+if(key==KeyEvent.KEYCODE_DPAD_LEFT) -10000L else 10000L).coerceAtLeast(0L)
+                            p.seekTo(if(p.duration>0) next.coerceAtMost(p.duration) else next)
+                        } else toast("Bu yayın sarılamıyor")
+                        KeyEvent.KEYCODE_DPAD_UP -> toast(playing.getOrNull(current)?.name ?: "Film")
+                        KeyEvent.KEYCODE_DPAD_DOWN -> toast("${p.currentPosition/60000} dk / ${if(p.duration>0) (p.duration/60000).toString() else "?"} dk")
+                    }
+                }
+                return true
+            }
+        }
         if(screen!=null) {
             val ok=event.keyCode==KeyEvent.KEYCODE_DPAD_CENTER || event.keyCode==KeyEvent.KEYCODE_ENTER
             if(ok && panel==null) { if(event.action==KeyEvent.ACTION_UP && !event.isCanceled) { if(event.eventTime-event.downTime>=700) { saveTrial() } else player?.let { if(it.playWhenReady) it.pause() else it.play() } }; return true }
