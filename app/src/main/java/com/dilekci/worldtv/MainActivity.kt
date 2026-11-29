@@ -242,26 +242,30 @@ class MainActivity : Activity() {
         val a=displayed; if(i !in a.indices) return; closeVideo(); playing=a
         val f=FrameLayout(this).apply { setBackgroundColor(0xFF000000.toInt()); isFocusable=true; isFocusableInTouchMode=true }; screen=f
         addContentView(f,FrameLayout.LayoutParams(-1,-1)); val pv=PlayerView(this).apply { useController=false }; f.addView(pv,FrameLayout.LayoutParams(-1,-1))
-        val loadControl=androidx.media3.exoplayer.DefaultLoadControl.Builder().setBufferDurationsMs(30000,90000,2000,8000).setTargetBufferBytes(48*1024*1024).setPrioritizeTimeOverSizeThresholds(false).build()
+        val loadControl=androidx.media3.exoplayer.DefaultLoadControl.Builder().setBufferDurationsMs(30000,90000,1000,5000).setTargetBufferBytes(64*1024*1024).setPrioritizeTimeOverSizeThresholds(false).build()
         val p=ExoPlayer.Builder(this).setLoadControl(loadControl).build(); player=p; pv.player=p
         p.addListener(object:Player.Listener { override fun onIsPlayingChanged(isPlaying:Boolean) { if(isPlaying) confirmed=true }; override fun onPlayerError(error:PlaybackException) { confirmed=false
             if(error.errorCode in 2000..2002 && retryCount<3 && p.playWhenReady) {
                 retryCount++
-                retryHandler.postDelayed({ if(player===p && p.playWhenReady) p.prepare() }, 2500L*retryCount)
+                val failedItem=p.currentMediaItem
+                retryHandler.postDelayed({ if(player===p && p.currentMediaItem==failedItem && p.playWhenReady && p.playerError!=null) p.prepare() }, 2500L*retryCount)
             } else toast("Yayın açılamadı")
         } })
         play(i); f.requestFocus()
     }
     private fun play(i:Int) {
-        val c=playing.getOrNull(i) ?: return; current=i; confirmed=false; retryCount=0; retryHandler.removeCallbacksAndMessages(null)
+        val c=playing.getOrNull(i) ?: return
+        val p=player ?: return
+        if(i==current && p.currentMediaItem?.localConfiguration?.uri?.toString()==c.url && p.playerError==null && p.playbackState!=Player.STATE_IDLE && p.playbackState!=Player.STATE_ENDED) { p.play(); return }
+        current=i; confirmed=false; retryCount=0; retryHandler.removeCallbacksAndMessages(null)
         val m=MediaItem.Builder().setUri(c.url); if(c.hls) m.setMimeType(MimeTypes.APPLICATION_M3U8)
-        try { player?.apply { stop(); clearMediaItems(); setMediaItem(m.build()); prepare(); playWhenReady=true } } catch(e:Exception) { toast("Yayın açılamadı") }
+        try { p.apply { setMediaItem(m.build()); prepare(); playWhenReady=true } } catch(e:Exception) { toast("Yayın açılamadı") }
     }
     private fun side() {
         val f=screen ?: return; if(panel!=null) return
         val p=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setBackgroundColor(0xEE192638.toInt()); setPadding(dp(8),dp(12),dp(8),dp(12)) }; panel=p
         f.addView(p,FrameLayout.LayoutParams(dp(300),-1,Gravity.START)); p.addView(text(if(category==iptv && source==Source.FILE) files.firstOrNull { it.id==selectedFile }?.name ?: "KANALLAR" else if(category==iptv) connections.firstOrNull { it.id==selectedConnection }?.name ?: source.title else "KANALLAR"))
-        val lv=channelList(playing) { i->play(i); hideSide() }; p.addView(lv,LinearLayout.LayoutParams(-1,0,1f)); lv.requestFocus(); lv.setSelection(current)
+        val lv=channelList(playing) { i->play(i) }; p.addView(lv,LinearLayout.LayoutParams(-1,0,1f)); lv.requestFocus(); lv.setSelection(current)
     }
     private fun hideSide() { panel?.let { (it.parent as? FrameLayout)?.removeView(it) }; panel=null; screen?.requestFocus() }
     private fun closeVideo() { retryHandler.removeCallbacksAndMessages(null); hideSide(); player?.release(); player=null; screen?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }; screen=null; playing=emptyList(); confirmed=false }
