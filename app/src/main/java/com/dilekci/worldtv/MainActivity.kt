@@ -17,6 +17,9 @@ import java.util.Locale
 
 class MainActivity : Activity() {
     private lateinit var binding: ActivityMainBinding
+    private var movieGroup: String? = null
+    private val posterCache = android.util.LruCache<String,android.graphics.Bitmap>(24)
+    private val posterPool = java.util.concurrent.ThreadPoolExecutor(2,2,0L,java.util.concurrent.TimeUnit.MILLISECONDS,java.util.concurrent.ArrayBlockingQueue<Runnable>(32),java.util.concurrent.ThreadPoolExecutor.DiscardPolicy())
     private val cinema = "🎬 Sinema"
     private val moviePrefs get() = getSharedPreferences("movie_resume_v1",MODE_PRIVATE)
     private val world = "🌍 Dünya TV"
@@ -118,6 +121,7 @@ class MainActivity : Activity() {
     override fun onCreate(state:Bundle?) {
         super.onCreate(state); binding=ActivityMainBinding.inflate(layoutInflater); setContentView(binding.root)
         read("world_tv_saved","channels","").filter { it.country in codes && it.url.startsWith("https://") }.forEach { c -> if(channels.none { same(it,c) }) { channels.add(c); saved.add(c) } }
+        initMoviePosters()
         loadWorldManagement()
         Source.values().filter { it!=Source.LEGACY }.forEach { lists.getValue(it).addAll(read("iptv_saved",it.key,"IPTV")) }
         loadConnections()
@@ -132,7 +136,7 @@ class MainActivity : Activity() {
     }
     private fun text(s:String)=TextView(this).apply { text=s; textSize=19f; setTextColor(-1); setPadding(dp(8),dp(8),dp(8),dp(8)) }
     private fun item(s:String,size:Float=19f,action:()->Unit)=text(s).apply { textSize=size; isFocusable=true; isClickable=true; setBackgroundResource(R.drawable.nav_item_background); setOnClickListener { action() } }
-    private fun select(c:String) { closeVideo(); if(c==iptv && source==Source.FILE && selectedFile==null && bucketCount("saved_iptv")>0) { selectedFile=permanentIptvId; group="Tüm Kanallar" }; category=c; trialQuery=""; if(c==trial) trialCountry="ALL"; render(); if(c==trial && !trialRefreshed) loadTrials() }
+    private fun select(c:String) { closeVideo(); if(c==iptv && source==Source.FILE && selectedFile==null && bucketCount("saved_iptv")>0) { selectedFile=permanentIptvId; group="Tüm Kanallar" }; category=c; trialQuery=""; movieGroup=null; if(c==trial) trialCountry="ALL"; render(); if(c==trial && !trialRefreshed) loadTrials() }
     private fun render() {
         content?.let { (it.parent as? LinearLayout)?.removeView(it) }; content=null; right=null
         binding.sectionTitle.text=category; binding.contentTitle.text=category
@@ -164,7 +168,9 @@ class MainActivity : Activity() {
             groups.forEach { g -> left.addView(item(g,16f) { group=g; renderRight() }) }
         } else if(category==cinema) {
             binding.contentDescription.text="${bucketCount("saved_movies")} film"
-            left.addView(item("Tüm Filmler",16f) { trialQuery=""; renderRight() })
+            left.addView(item("Tüm Filmler",16f) { movieGroup=null; trialQuery=""; renderRight() })
+            left.addView(item("Film türleri",16f) { chooseMovieGroup() })
+            left.addView(item("Film adresini değiştir",16f) { chooseMovieEdit() })
             left.addView(item("🔍 Film ara",16f) { searchTrial() })
             left.addView(item("📂 Film listesi yükle",16f) { pickFile(504) })
             left.addView(item("M3U Film URL",16f) { movieUrl() })
@@ -198,6 +204,7 @@ class MainActivity : Activity() {
     }
     private fun allIptv():List<Channel> = if(isPermanentIptv()) dbList("saved_iptv") else if(source==Source.FILE) files.firstOrNull { it.id==selectedFile }?.channels ?: emptyList() else connections.firstOrNull { it.id==selectedConnection && it.source==source }?.channels ?: emptyList()
     private fun active():List<Channel> = when(category) {
+        cinema -> dbList("saved_movies",query=trialQuery,groupFilter=movieGroup)
         iptvTrial -> dbList("iptv", query=trialQuery)
         trial -> dbList("world", query=trialQuery, countryFilter=if(trialQuery.isBlank() && trialCountry!="ALL") trialCountry else null, includeCache=true)
         iptv -> allIptv().let { if(group=="Tüm Kanallar") it else it.filter { c->c.group==group } }
@@ -233,16 +240,71 @@ class MainActivity : Activity() {
                 override fun getItem(position:Int)=a[position]
                 override fun getItemId(position:Int)=position.toLong()
                 override fun getView(position:Int,convertView:View?,parent:ViewGroup?):View {
-                    val v=convertView as? TextView ?: this@MainActivity.text("").apply {
-                        layoutParams=AbsListView.LayoutParams(-1,dp(145)); gravity=Gravity.CENTER
-                        maxLines=4; textSize=15f; setBackgroundResource(R.drawable.nav_item_background)
+                    val v=convertView as? LinearLayout ?: LinearLayout(this@MainActivity).apply {
+                        orientation=LinearLayout.VERTICAL; layoutParams=AbsListView.LayoutParams(-1,dp(210))
+                        setBackgroundResource(R.drawable.nav_item_background)
+                        addView(ImageView(this@MainActivity).apply { scaleType=ImageView.ScaleType.FIT_CENTER },LinearLayout.LayoutParams(-1,0,1f))
+                        addView(this@MainActivity.text("").apply { textSize=14f; maxLines=2; gravity=Gravity.CENTER },LinearLayout.LayoutParams(-1,dp(54)))
                     }
-                    v.text="🎬\n${a[position].name}"; return v
+                    val c=a[position]; val img=v.getChildAt(0) as ImageView
+                    (v.getChildAt(1) as TextView).text=c.name
+                    loadPoster(img,c.url); return v
                 }
             }
             setOnItemClickListener { _,_,i,_->openVideo(i,a) }
         }
         r.addView(grid,LinearLayout.LayoutParams(-1,0,1f))
+    }
+    private fun chooseMovieGroup() {
+        val groups=db.rawQuery("SELECT DISTINCT grp FROM ch WHERE bucket=? ORDER BY grp",arrayOf("saved_movies")).use { c -> mutableListOf<String>().apply { while(c.moveToNext()) add(c.getString(0)) } }
+        val options=listOf("Tüm Filmler")+groups
+        AlertDialog.Builder(this).setTitle("Film türleri").setItems(options.toTypedArray()) { _,i -> movieGroup=if(i==0) null else groups[i-1]; renderRight() }.show()
+    }
+    private fun chooseMovieEdit() {
+        if(busy) return
+        val a=dbList("saved_movies"); if(a.isEmpty()) { toast("Film yok"); return }
+        val d=AlertDialog.Builder(this).setTitle("Film seçin").setNegativeButton("İptal",null).create()
+        d.setView(channelList(a) { i -> d.dismiss(); editMovie(a[i]) }); d.show()
+    }
+    private fun editMovie(c:Channel) {
+        val e=input("Yeni izinli film adresi"); e.setText(c.url)
+        AlertDialog.Builder(this).setTitle(c.name).setView(e).setPositiveButton("Güncelle") { _,_ ->
+            val u=e.text.toString().trim()
+            val valid=try { val x=URL(u); x.host.isNotBlank() && x.protocol in listOf("http","https") } catch(ex:Exception) { false }
+            if(!valid) { toast("Geçersiz adres"); return@setPositiveButton }
+            if(u==c.url) return@setPositiveButton
+            try {
+                val v=android.content.ContentValues().apply { put("url",u); put("hls",if(u.substringBefore('?').endsWith(".m3u8",true)) 1 else 0) }
+                if(db.update("ch",v,"bucket=? AND url=?",arrayOf("saved_movies",c.url))==1) { toast("Adres güncellendi"); render() }
+            } catch(ex:Exception) { toast("Adres güncellenemedi; eski kayıt korundu") }
+        }.setNegativeButton("İptal",null).show()
+    }
+    private fun loadPoster(img:ImageView,filmUrl:String) {
+        val u=db.rawQuery("SELECT image FROM movie_posters WHERE url=?",arrayOf(filmUrl)).use { if(it.moveToFirst()) it.getString(0) else null }; img.tag=u
+        img.setImageResource(android.R.drawable.ic_media_play)
+        if(u==null || !u.startsWith("https://")) return
+        posterCache.get(u)?.let { img.setImageBitmap(it); return }
+        posterPool.execute {
+            try {
+                val req=okhttp3.Request.Builder().url(u).build()
+                playlistClient.newCall(req).execute().use poster@ { response ->
+                    if(!response.isSuccessful) return@poster
+                    val body=response.body ?: return@poster
+                    val bytes=body.byteStream().use { stream ->
+                        val out=java.io.ByteArrayOutputStream(); val buf=ByteArray(8192)
+                        while(true) { val n=stream.read(buf); if(n<0) break; if(out.size()+n>2*1024*1024) return@poster; out.write(buf,0,n) }
+                        out.toByteArray()
+                    }
+                    val opt=android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds=true }
+                    android.graphics.BitmapFactory.decodeByteArray(bytes,0,bytes.size,opt)
+                    if(opt.outWidth<=0 || opt.outHeight<=0) return@poster
+                    var sample=1; while(opt.outWidth/sample>480 || opt.outHeight/sample>640) sample*=2
+                    opt.inJustDecodeBounds=false; opt.inSampleSize=sample
+                    val bmp=android.graphics.BitmapFactory.decodeByteArray(bytes,0,bytes.size,opt) ?: return@poster
+                    posterCache.put(u,bmp); runOnUiThread { if(!isDestroyed && img.tag==u) img.setImageBitmap(bmp) }
+                }
+            } catch(ex:Exception) { }
+        }
     }
     private fun movieUrl() {
         val e=input("İzinli M3U film listesi URL")
@@ -829,7 +891,7 @@ class MainActivity : Activity() {
             if(event.action==KeyEvent.ACTION_DOWN) when(event.keyCode) { KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT -> { side(); return true }; KeyEvent.KEYCODE_BACK -> { if(panel!=null) hideSide() else { closeVideo(); render(); binding.sectionContainer.getChildAt(categories.indexOf(if(category==iptvTrial || category==trial) settings else category))?.requestFocus() }; return true } }
         }; if(screen==null && category==iptv && source==Source.FILE && selectedFile!=null && event.keyCode==KeyEvent.KEYCODE_BACK && event.action==KeyEvent.ACTION_DOWN) { selectedFile=null; renderRight(); right?.getChildAt(1)?.requestFocus(); return true }; return super.dispatchKeyEvent(event)
     }
-    override fun onDestroy() { closeVideo(); super.onDestroy() }
+    override fun onDestroy() { posterPool.shutdownNow(); closeVideo(); super.onDestroy() }
 
     private val dbHelper by lazy {
         object: android.database.sqlite.SQLiteOpenHelper(this, "dilekci_trial_v2.db", null, 1) {
@@ -842,6 +904,7 @@ class MainActivity : Activity() {
         }
     }
     private val db get() = dbHelper.writableDatabase
+    private fun initMoviePosters() { db.execSQL("CREATE TABLE IF NOT EXISTS movie_posters(url TEXT PRIMARY KEY,image TEXT NOT NULL)") }
     private fun insertDb(bucket:String,c:Channel):Boolean {
         val v=android.content.ContentValues().apply { put("bucket",bucket); put("name",c.name); put("url",c.url); put("country",c.country); put("hls",if(c.hls) 1 else 0); put("grp",c.group) }
         return db.insertWithOnConflict("ch",null,v,android.database.sqlite.SQLiteDatabase.CONFLICT_IGNORE)!=-1L
@@ -870,10 +933,11 @@ class MainActivity : Activity() {
     private fun clearDb(bucket:String):Boolean = try { db.delete("ch","bucket=?",arrayOf(bucket)); true } catch(e:Exception) { toast("Liste silinemedi"); false }
     private fun refreshDb() { importedWorld=dbList("world"); importedIptv=dbList("iptv") }
     private fun dbCountries():List<String> = db.rawQuery("SELECT DISTINCT country FROM ch WHERE bucket IN ('world','cache')",null).use { c -> val out=mutableListOf<String>(); while(c.moveToNext()) out.add(c.getString(0)); out }
-    private fun dbList(bucket:String,query:String="",countryFilter:String?=null,includeCache:Boolean=false):List<Channel> {
+    private fun dbList(bucket:String,query:String="",countryFilter:String?=null,includeCache:Boolean=false,groupFilter:String?=null):List<Channel> {
         val args=mutableListOf(bucket)
         var where=if(includeCache) "(bucket=? OR (bucket='cache' AND NOT EXISTS (SELECT 1 FROM ch AS w WHERE w.bucket='world' AND w.url=ch.url)))" else "bucket=?"
         if(countryFilter!=null) { where+=" AND country=?"; args.add(countryFilter) }
+        if(groupFilter!=null) { where+=" AND grp=?"; args.add(groupFilter) }
         if(query.isNotBlank()) { where+=" AND instr(lower(name),lower(?))>0"; args.add(query) }
         val ids=db.rawQuery("SELECT id FROM ch WHERE $where ORDER BY CASE WHEN bucket='cache' THEN 1 ELSE 0 END,id",args.toTypedArray()).use { c -> LongArray(c.count).also { a -> var i=0; while(c.moveToNext()) a[i++]=c.getLong(0) } }
         return object:AbstractList<Channel>() {
@@ -911,7 +975,8 @@ class MainActivity : Activity() {
         val fallback=if(bucket=="world") manualCountry ?: (root?.takeIf { it.host.equals("iptv-org.github.io",true) }?.path?.let { Regex("/iptv/countries/([a-zA-Z]{2})\\.m3u8?$").find(it)?.groupValues?.get(1)?.uppercase(Locale.ROOT) }?.takeIf { it in codes } ?: "ZZ") else "IPTV"
         var country=fallback
         val gr=Regex("group-title=\"([^\"]*)\"",RegexOption.IGNORE_CASE)
-        var name=""; var grp="Genel"; var first=true; var total=0L; var added=0; var count=0
+        var name=""; var grp="Genel"; var first=true; var total=0L; var added=0; var count=0; var logo=""
+        val logoAttr=Regex("""tvg-logo="([^"]*)"""" ,RegexOption.IGNORE_CASE)
         db.beginTransaction()
         try {
             count=db.rawQuery("SELECT count(*) FROM ch WHERE bucket=?",arrayOf(bucket)).use { it.moveToFirst(); it.getInt(0) }
@@ -924,7 +989,7 @@ class MainActivity : Activity() {
                     if(base==null || added>0) error("HLS playlist")
                     if(insertDb(bucket,Channel("HLS Yayını",base,country,true))) { added++; count++ }; if(count>150000) throw ListLimit(); break
                 }
-                if(line.startsWith("#EXTINF:")) { name=line.substringAfterLast(',').trim(); grp=gr.find(line)?.groupValues?.get(1)?.ifBlank { "Genel" } ?: "Genel"; country=if(bucket=="world" && manualCountry==null) detectCountry(line,grp,fallback) else fallback }
+                if(line.startsWith("#EXTINF:")) { logo=if(bucket=="saved_movies") logoAttr.find(line)?.groupValues?.get(1).orEmpty() else ""; name=line.substringAfterLast(',').trim(); grp=gr.find(line)?.groupValues?.get(1)?.ifBlank { "Genel" } ?: "Genel"; country=if(bucket=="world" && manualCountry==null) detectCountry(line,grp,fallback) else fallback }
                 else if(!line.startsWith("#")) {
                     val u=try { if(root!=null) URL(root,line).toString() else line } catch(e:Exception) { line }
                     if(u.startsWith("https://") || u.startsWith("http://")) {
@@ -934,7 +999,8 @@ class MainActivity : Activity() {
                             if(manualCountry!=null) db.update("ch",values,"bucket=? AND url=?",arrayOf(bucket,u))
                             else db.update("ch",values,"bucket=? AND url=? AND country=?",arrayOf(bucket,u,"ZZ"))
                         }
-                    }; name=""; grp="Genel"; country=fallback
+                        if(bucket=="saved_movies" && logo.startsWith("https://")) db.execSQL("INSERT OR REPLACE INTO movie_posters(url,image) VALUES(?,?)",arrayOf<Any>(u,logo))
+                    }; name=""; grp="Genel"; country=fallback; logo=""
                 }
             }
             db.setTransactionSuccessful(); return added
