@@ -49,7 +49,7 @@ class MainActivity : Activity() {
     private fun isPermanentIptv() = source==Source.FILE && selectedFile==permanentIptvId
     private var group = "Tüm Kanallar"
     private var replacement: String? = null
-    private val categories = listOf("🇹🇷 Türkiye", world, "🎬 Sinema", "📺 Diziler", "🌿 Belgeseller", "⚽ Spor", "📰 Haber", "⭐ Favoriler", iptv, settings)
+    private val categories = listOf("🇹🇷 Türkiye", world, "🎬 Sinema", "📺 Diziler", "🌿 Belgeseller", "⚽ Spor", "📰 Haber", "⭐ Favoriler", "🧪 IPTV Deneme", iptv, settings)
     private data class Channel(val name:String,val url:String,val country:String,val hls:Boolean=false,val group:String="Genel")
     private enum class Source(val key:String,val title:String) {
         XTREAM("xtream_channels","Xtream Codes"), URL("url_channels","M3U URL"), FILE("file_channels","M3U Dosyası"), LEGACY("channels","Eski IPTV Kayıtları")
@@ -111,9 +111,9 @@ class MainActivity : Activity() {
     private fun clearTrial(isWorld:Boolean) {
         if(busy) { toast("Liste yükleniyor"); return }
         val key=if(isWorld) "world" else "iptv"
-        AlertDialog.Builder(this).setMessage("Yüklenen deneme kanalları silinsin mi? Kalıcı kanallar korunur.").setPositiveButton("Sil") { _,_ ->
+        AlertDialog.Builder(this).setMessage("Yüklenen deneme kanalları silinsin mi? Kalıcı kanallar korunur.").setPositiveButton("Evet") { _,_ ->
             if(clearDb(key)) { refreshDb(); render() }
-        }.setNegativeButton("İptal",null).show()
+        }.setNegativeButton("Hayır",null).show()
     }
     private val allowed = mapOf(
         "TR" to "TRT Haber|TRT World|TRT Belgesel|TRT EBA TV", "DE" to "DW English|DW Deutsch|DW Español|tagesschau24", "FR" to "France 24 English|France 24 French|France 24 Arabic|France 24 Spanish|Franceinfo", "GB" to "Sky News|BBC News", "US" to "CBS News|CBS News 24/7|ABC News Live|NBC News NOW|NASA TV|NASA+|PBS NewsHour", "CA" to "Savoir Média|CBC News|CBC News Explore", "AU" to "ABC News|ABC News Australia", "JP" to "NHK WORLD-JAPAN|NHK World Japan", "KR" to "Arirang TV|Arirang World|KBS World", "AT" to "oe24 TV|W24|Tirol TV", "CH" to "SRF info", "IT" to "Rai News 24", "ES" to "Canal 24 Horas|24h", "PT" to "RTP Notícias|RTP Internacional", "MX" to "Canal Once|Canal 22", "RO" to "TVR International|TVR Info", "GR" to "ERT News|ERT World", "IN" to "DD News|DD India", "SG" to "CNA|Channel NewsAsia", "NZ" to "RNZ", "BR" to "TV Brasil|TV Cultura", "AR" to "Canal Encuentro", "CL" to "24 Horas", "FI" to "Yle TV1", "NO" to "NRK1", "SE" to "SVT24", "NL" to "NPO Nieuws", "BE" to "VRT NWS", "ZA" to "SABC News", "KE" to "KBC Channel 1", "ID" to "TVRI World", "TH" to "Thai PBS", "MY" to "Bernama TV"
@@ -139,6 +139,7 @@ class MainActivity : Activity() {
         super.onCreate(state); binding=ActivityMainBinding.inflate(layoutInflater); setContentView(binding.root)
         read("world_tv_saved","channels","").filter { it.country in codes && it.url.startsWith("https://") }.forEach { c -> if(channels.none { same(it,c) }) { channels.add(c); saved.add(c) } }
         initMoviePosters()
+        db.execSQL("CREATE TABLE IF NOT EXISTS iptv_named(bucket TEXT PRIMARY KEY, title TEXT NOT NULL)")
         loadWorldManagement()
         Source.values().filter { it!=Source.LEGACY }.forEach { lists.getValue(it).addAll(read("iptv_saved",it.key,"IPTV")) }
         loadConnections()
@@ -167,22 +168,27 @@ class MainActivity : Activity() {
         row.addView(r,LinearLayout.LayoutParams(0,-1,1.5f)); right=r
         if(category==iptvTrial) {
             binding.contentDescription.text="$importedIptvCount kanal • Kaydetmek için OK uzun basın"
-            left.addView(item("M3U URL ile Deneme",16f) { m3uTrial() })
-            left.addView(item("📂 Dosya yükle",16f) { pickFile(503) })
+            left.addView(item("🌐 M3U URL ile Liste Yükle",16f) { m3uTrial() })
+            left.addView(item("📂 Dosyadan Liste Yükle (M3U/M3U8)",16f) { pickFile(503) })
             left.addView(item("🔍 Kanal ara",16f) { searchTrial() })
             left.addView(item("📥 Tüm deneme listesini kaydet",16f) { chooseDestination(null) })
             left.addView(item("🗑️ Kaydedilen kanalları yönet",16f) { chooseDeleteCategory() })
             left.addView(item("🗑️ Tek kanal sil",16f) { chooseIptvDelete(false) })
-            left.addView(item("Deneme listesini temizle",16f) { clearTrial(false) })
+            left.addView(item("🗑️ Çoklu kanal sil",16f) { chooseIptvDelete(true) })
+            left.addView(item("Tüm kanalları sil",16f) { clearTrial(false) })
             left.addView(item("⚙️ Ayarlar",16f) { select(settings) })
         } else if(category==iptv) {
             val f=files.firstOrNull { it.id==selectedFile }
-            binding.contentTitle.text=if(isPermanentIptv()) "Kaydedilen IPTV Kanalları" else if(source==Source.FILE) f?.name ?: "IPTV" else connections.firstOrNull { it.id==selectedConnection }?.name ?: source.title
-            val all=allIptv(); binding.contentDescription.text="${all.size} kanal"
+            binding.contentTitle.text=if(isPermanentIptv()) "Kaydedilen IPTV Kanalları" else if(source==Source.FILE) namedTitle() ?: f?.name ?: "IPTV" else connections.firstOrNull { it.id==selectedConnection }?.name ?: source.title
+            val all=if(namedBucket()!=null || isPermanentIptv()) emptyList() else allIptv(); binding.contentDescription.text="${if(namedBucket()!=null || isPermanentIptv()) bucketCount(namedBucket() ?: "saved_iptv") else all.size} kanal"
             left.addView(text("KATEGORİLER"))
-            val groups=if(isPermanentIptv()) listOf("Tüm Kanallar") else listOf("Tüm Kanallar")+all.map { it.group }.distinct().filter { it!="Tüm Kanallar" }.sorted()
+            val groups=if(isPermanentIptv() || namedBucket()!=null) listOf("Tüm Kanallar") else listOf("Tüm Kanallar")+all.map { it.group }.distinct().filter { it!="Tüm Kanallar" }.sorted()
             if(group !in groups) group="Tüm Kanallar"
-            left.addView(item("⚙️ Liste seç",16f) { select(settings) })
+            left.addView(item("🌐 M3U URL ile Liste Yükle",16f) { namedIptvUrl() })
+            left.addView(item("📂 Dosyadan Liste Yükle (M3U/M3U8)",16f) { pickFile(510) })
+            left.addView(item("📋 Liste seç",16f) { namedIptvChoose(false) })
+            left.addView(item("🗑️ Liste sil",16f) { namedIptvChoose(true) })
+            left.addView(item("🔍 Kanal ara",16f) { searchTrial() })
             left.addView(item("Kaydedilen IPTV Kanalları",16f) { source=Source.FILE; selectedFile=permanentIptvId; group="Tüm Kanallar"; render() })
             left.addView(item("🗑️ Tek kanal sil",16f) { chooseIptvDelete(false) })
             left.addView(item("🗑️ Çoklu kanal sil",16f) { chooseIptvDelete(true) })
@@ -267,7 +273,7 @@ class MainActivity : Activity() {
     private fun chooseIptvDelete(multiple:Boolean) {
         if(busy || screen!=null) { toast("İşlem devam ediyor"); return }
         if(category!=iptv && category!=iptvTrial) return
-        val bucket=if(category==iptvTrial) "iptv" else if(isPermanentIptv()) "saved_iptv" else null
+        val bucket=if(category==iptvTrial) "iptv" else if(isPermanentIptv()) "saved_iptv" else namedBucket()
         val fileId=if(bucket==null && source==Source.FILE) selectedFile else null
         val connectionId=if(bucket==null && source!=Source.FILE) selectedConnection else null
         val a=active()
@@ -319,7 +325,7 @@ class MainActivity : Activity() {
     }
     private fun deleteIptvSelection(a:List<Channel>,indices:Set<Int>,bucket:String?,fileId:String?,connectionId:String?) {
         if(busy || indices.isEmpty()) return
-        if(bucket !in listOf("iptv","saved_iptv",null)) return
+        if(bucket !in listOf("iptv","saved_iptv",null) && bucket!=namedBucket()) return
         if(bucket==null && fileId==null && connectionId==null) return
         closeVideo(); right?.removeAllViews(); busy=true
         val oldFiles=files.toList(); val oldConnections=connections.toList()
@@ -369,7 +375,7 @@ class MainActivity : Activity() {
             }
         }.start()
     }
-    private fun allIptv():List<Channel> = if(isPermanentIptv()) dbList("saved_iptv") else if(source==Source.FILE) files.firstOrNull { it.id==selectedFile }?.channels ?: emptyList() else connections.firstOrNull { it.id==selectedConnection && it.source==source }?.channels ?: emptyList()
+    private fun allIptv():List<Channel> = if(namedBucket()!=null) dbList(namedBucket()!!) else if(isPermanentIptv()) dbList("saved_iptv") else if(source==Source.FILE) files.firstOrNull { it.id==selectedFile }?.channels ?: emptyList() else connections.firstOrNull { it.id==selectedConnection && it.source==source }?.channels ?: emptyList()
     private fun active():List<Channel> = when(category) {
         cinema, series, docs -> dbList(vodBucket(),query=trialQuery,groupFilter=movieGroup)
         sports -> dbList("saved_sports",query=trialQuery,groupFilter=sportGroup)
@@ -378,7 +384,7 @@ class MainActivity : Activity() {
         favorites -> dbList("saved_favorites",query=trialQuery,groupFilter=favoriteGroup)
         iptvTrial -> dbList("iptv", query=trialQuery)
         trial -> dbList("world", query=trialQuery, countryFilter=if(trialQuery.isBlank() && trialCountry!="ALL") trialCountry else null, includeCache=true)
-        iptv -> allIptv().let { if(group=="Tüm Kanallar") it else it.filter { c->c.group==group } }
+        iptv -> if(namedBucket()!=null || isPermanentIptv()) dbList(namedBucket() ?: "saved_iptv",query=trialQuery) else allIptv().let { a -> if(group=="Tüm Kanallar" && trialQuery.isBlank()) a else a.filter { c -> (group=="Tüm Kanallar" || c.group==group) && c.name.contains(trialQuery,true) } }
         world -> channels.filter { it.country==country }
         else -> permanentBuckets[category]?.let { dbList(it,query=trialQuery) } ?: emptyList()
     }
@@ -591,6 +597,64 @@ class MainActivity : Activity() {
             }.start()
         }.setNegativeButton("İptal",null).show()
     }
+    private fun namedBucket():String? = selectedFile?.takeIf { source==Source.FILE && it.startsWith("named_iptv_") }
+    private fun namedTitle():String? = namedBucket()?.let { b -> db.rawQuery("SELECT title FROM iptv_named WHERE bucket=?",arrayOf(b)).use { if(it.moveToFirst()) it.getString(0) else null } }
+    private fun askNamedTitle(default:String,action:(String)->Unit) {
+        val e=input("Liste adı"); e.setText(default)
+        AlertDialog.Builder(this).setTitle("Listeyi isimle kaydet").setView(e).setPositiveButton("Kaydet") { _,_ ->
+            val title=e.text.toString().trim(); if(title.isBlank()) toast("Liste adı girin") else action(title)
+        }.setNegativeButton("İptal",null).show()
+    }
+    private fun namedIptvUrl() {
+        if(busy) return
+        val e=input("İzinli M3U veya M3U8 URL")
+        AlertDialog.Builder(this).setTitle("IPTV URL yükle").setView(e).setPositiveButton("Devam") { _,_ ->
+            val u=e.text.toString().trim()
+            if(!u.startsWith("https://") && !u.startsWith("http://")) toast("Geçerli URL girin") else askNamedTitle("") { title -> importNamed(title,u,null) }
+        }.setNegativeButton("İptal",null).show()
+    }
+    private fun importNamed(title:String,url:String?,uri:android.net.Uri?) {
+        if(busy) return
+        busy=true
+        val bucket="named_iptv_"+java.util.UUID.randomUUID().toString()
+        val progress=AlertDialog.Builder(this).setMessage("IPTV listesi yükleniyor...").setCancelable(false).create(); progress.show()
+        Thread {
+            var ok=false
+            val message=try {
+                val n=if(url!=null) importRemotePlaylist(url,bucket) else contentResolver.openInputStream(uri!!)?.bufferedReader(Charsets.UTF_8)?.use { importDb(bucket,it,null) } ?: error("Dosya okunamadı")
+                if(n==0) error("Liste boş")
+                db.execSQL("INSERT INTO iptv_named(bucket,title) VALUES(?,?)",arrayOf<Any>(bucket,title)); ok=true
+                "$n kanal kaydedildi"
+            } catch(e:Exception) { try { db.delete("ch","bucket=?",arrayOf(bucket)) } catch(ignored:Exception) {} ; connectionError(e) }
+            runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { progress.dismiss(); if(ok) { source=Source.FILE; selectedFile=bucket; group="Tüm Kanallar"; select(iptv) }; toast(message) } }
+        }.start()
+    }
+    private fun namedIptvChoose(remove:Boolean) {
+        if(busy) return
+        val named=db.rawQuery("SELECT bucket,title FROM iptv_named ORDER BY title",null).use { c -> mutableListOf<Pair<String,String>>().apply { while(c.moveToNext()) add(c.getString(0) to c.getString(1)) } }
+        val options=named.map { it.second }+files.map { it.name }+connections.map { it.name }
+        if(options.isEmpty()) { toast("Kayıtlı liste yok"); return }
+        AlertDialog.Builder(this).setTitle(if(remove) "Silinecek liste" else "Kayıtlı listeler").setItems(options.toTypedArray()) { _,i ->
+            if(!remove) {
+                when { i<named.size -> { source=Source.FILE; selectedFile=named[i].first }; i<named.size+files.size -> { source=Source.FILE; selectedFile=files[i-named.size].id }; else -> { val c=connections[i-named.size-files.size]; source=c.source; selectedConnection=c.id } }
+                group="Tüm Kanallar"; trialQuery=""; render()
+            } else AlertDialog.Builder(this).setTitle("Silme onayı").setMessage("${options[i]} silinsin mi? Diğer listeler korunur.").setPositiveButton("Evet") { _,_ ->
+                if(!busy) when {
+                    i<named.size -> deleteNamedList(named[i].first)
+                    i<named.size+files.size -> { val id=files[i-named.size].id; persistFiles(files.filter { it.id!=id }) }
+                    else -> { val id=connections[i-named.size-files.size].id; persistConnections(connections.filter { it.id!=id }) }
+                }
+            }.setNegativeButton("Hayır",null).show()
+        }.setNegativeButton("İptal",null).show()
+    }
+    private fun deleteNamedList(bucket:String) {
+        if(busy) return
+        busy=true; right?.removeAllViews()
+        Thread {
+            val ok=try { db.beginTransaction(); try { db.delete("ch","bucket=?",arrayOf(bucket)); db.delete("iptv_named","bucket=?",arrayOf(bucket)); db.setTransactionSuccessful() } finally { db.endTransaction() }; true } catch(e:Exception) { false }
+            runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { if(ok && selectedFile==bucket) selectedFile=null; render(); toast(if(ok) "Liste silindi" else "Liste silinemedi") } }
+        }.start()
+    }
     private fun renderSettings(row:LinearLayout) {
         binding.contentTitle.text="IPTV BAĞLANTI AYARLARI"; binding.contentDescription.text="Yüklenen listeleri yönet"
         val l=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }; val r=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
@@ -696,7 +760,7 @@ class MainActivity : Activity() {
     private fun side() {
         val f=screen ?: return; if(panel!=null) return; hidePlaybackOverlay()
         val p=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setBackgroundColor(0xEE192638.toInt()); setPadding(dp(8),dp(12),dp(8),dp(12)) }; panel=p
-        f.addView(p,FrameLayout.LayoutParams(dp(300),-1,Gravity.START)); p.addView(text(if(category==iptv && source==Source.FILE) files.firstOrNull { it.id==selectedFile }?.name ?: "KANALLAR" else if(category==iptv) connections.firstOrNull { it.id==selectedConnection }?.name ?: source.title else "KANALLAR"))
+        f.addView(p,FrameLayout.LayoutParams(dp(300),-1,Gravity.START)); p.addView(text(if(category==iptv && source==Source.FILE) namedTitle() ?: files.firstOrNull { it.id==selectedFile }?.name ?: "KANALLAR" else if(category==iptv) connections.firstOrNull { it.id==selectedConnection }?.name ?: source.title else "KANALLAR"))
         val lv=channelList(playing) { i->play(i) }; p.addView(lv,LinearLayout.LayoutParams(-1,0,1f)); lv.requestFocus(); lv.setSelection(current)
     }
     private fun hideSide() { panel?.let { (it.parent as? FrameLayout)?.removeView(it) }; panel=null; screen?.requestFocus() }
@@ -1141,10 +1205,12 @@ class MainActivity : Activity() {
     }
     private fun pickFile(request:Int=501) { try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="*/*" },request) } catch(e:Exception) { toast("Dosya seçici bulunamadı") } }
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?) {
-        super.onActivityResult(requestCode,resultCode,data); if(requestCode !in 501..509) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy) { toast("Liste yükleniyor"); return }; busy=true
+        super.onActivityResult(requestCode,resultCode,data); if(requestCode !in 501..510) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy) { toast("Liste yükleniyor"); return }; busy=true
         val manualCountry=if(requestCode==502) pendingWorldCountry else null; pendingWorldCountry=null
         Thread { try { val filename=contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use { c -> if(c.moveToFirst()) c.getString(0) else null } ?: "M3U dosyası"
-            if(requestCode==501) {
+            if(requestCode==510) {
+                runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) askNamedTitle(filename) { title -> importNamed(title,null,uri) } }
+            } else if(requestCode==501) {
                 val a=contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { parse(it) } ?: error("Dosya okunamadı")
                 runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) saveFile(filename,a) }
             } else {
@@ -1285,7 +1351,7 @@ class MainActivity : Activity() {
         if(screen!=null) {
             val ok=event.keyCode==KeyEvent.KEYCODE_DPAD_CENTER || event.keyCode==KeyEvent.KEYCODE_ENTER
             if(ok && panel==null) { if(event.action==KeyEvent.ACTION_UP && !event.isCanceled) { if(event.eventTime-event.downTime>=700) { saveTrial() } else player?.let { togglePlayback(it) } }; return true }
-            if(event.action==KeyEvent.ACTION_DOWN) when(event.keyCode) { KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT -> { side(); return true }; KeyEvent.KEYCODE_BACK -> { if(panel!=null) hideSide() else { closeVideo(); render(); binding.sectionContainer.getChildAt(categories.indexOf(if(category==iptvTrial || category==trial) settings else category))?.requestFocus() }; return true } }
+            if(event.action==KeyEvent.ACTION_DOWN) when(event.keyCode) { KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT -> { side(); return true }; KeyEvent.KEYCODE_BACK -> { if(panel!=null) hideSide() else { closeVideo(); render(); binding.sectionContainer.getChildAt(categories.indexOf(if(category==trial) settings else category))?.requestFocus() }; return true } }
         }; if(screen==null && category==iptv && source==Source.FILE && selectedFile!=null && event.keyCode==KeyEvent.KEYCODE_BACK && event.action==KeyEvent.ACTION_DOWN) { selectedFile=null; renderRight(); right?.getChildAt(1)?.requestFocus(); return true }; return super.dispatchKeyEvent(event)
     }
     override fun onDestroy() { idleHandler.removeCallbacksAndMessages(null); dismissSaver(); posterPool.shutdownNow(); posterCache.evictAll(); closeVideo(); super.onDestroy() }
