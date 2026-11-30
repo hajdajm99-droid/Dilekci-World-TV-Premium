@@ -170,6 +170,7 @@ class MainActivity : Activity() {
             left.addView(item("🔍 Kanal ara",16f) { searchTrial() })
             left.addView(item("📥 Tüm deneme listesini kaydet",16f) { chooseDestination(null) })
             left.addView(item("🗑️ Kaydedilen kanalları yönet",16f) { chooseDeleteCategory() })
+            left.addView(item("🗑️ Tek kanal sil",16f) { chooseIptvDelete(false) })
             left.addView(item("Deneme listesini temizle",16f) { clearTrial(false) })
             left.addView(item("⚙️ Ayarlar",16f) { select(settings) })
         } else if(category==iptv) {
@@ -181,6 +182,8 @@ class MainActivity : Activity() {
             if(group !in groups) group="Tüm Kanallar"
             left.addView(item("⚙️ Liste seç",16f) { select(settings) })
             left.addView(item("Kaydedilen IPTV Kanalları",16f) { source=Source.FILE; selectedFile=permanentIptvId; group="Tüm Kanallar"; render() })
+            left.addView(item("🗑️ Tek kanal sil",16f) { chooseIptvDelete(false) })
+            left.addView(item("🗑️ Çoklu kanal sil",16f) { chooseIptvDelete(true) })
             groups.forEach { g -> left.addView(item(g,16f) { group=g; renderRight() }) }
         } else if(category==favorites) {
             binding.contentDescription.text="${bucketCount("saved_favorites")} favori"
@@ -258,6 +261,111 @@ class MainActivity : Activity() {
             }
         }
         renderRight()
+    }
+    private fun chooseIptvDelete(multiple:Boolean) {
+        if(busy || screen!=null) { toast("İşlem devam ediyor"); return }
+        if(category!=iptv && category!=iptvTrial) return
+        val bucket=if(category==iptvTrial) "iptv" else if(isPermanentIptv()) "saved_iptv" else null
+        val fileId=if(bucket==null && source==Source.FILE) selectedFile else null
+        val connectionId=if(bucket==null && source!=Source.FILE) selectedConnection else null
+        val a=active()
+        if(a.isEmpty()) { toast("Kanal bulunamadı"); return }
+        val label=binding.contentTitle.text.toString()
+        fun confirm(indices:Set<Int>) {
+            if(indices.isEmpty()) { toast("Önce kanal seçin"); return }
+            val description=if(indices.size==1) a[indices.first()].name else "${indices.size} seçili kanal"
+            AlertDialog.Builder(this).setTitle("Silme onayı")
+                .setMessage("$label: $description silinsin mi? Diğer listeler korunur.")
+                .setPositiveButton("Evet") { _,_ -> deleteIptvSelection(a,indices,bucket,fileId,connectionId) }
+                .setNegativeButton("Hayır",null).show()
+        }
+        if(!multiple) {
+            val dialog=AlertDialog.Builder(this).setTitle("Silinecek kanal").setNegativeButton("İptal",null).create()
+            val lv=channelList(a) { i -> dialog.dismiss(); confirm(setOf(i)) }
+            dialog.setView(lv); dialog.show(); lv.requestFocus(); return
+        }
+        val selected=HashSet<Int>()
+        val box=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
+        val count=text("0 kanal seçildi • OK ile işaretleyin")
+        box.addView(count)
+        val lv=ListView(this).apply {
+            adapter=object:BaseAdapter() {
+                override fun getCount()=a.size
+                override fun getItem(position:Int)=a[position]
+                override fun getItemId(position:Int)=position.toLong()
+                override fun getView(position:Int,convertView:View?,parent:ViewGroup?):View {
+                    val v=convertView as? TextView ?: this@MainActivity.text("")
+                    v.text="${if(position in selected) "☑" else "☐"} ${position+1}. ${a[position].name}"
+                    return v
+                }
+            }
+            setOnItemClickListener { _,_,i,_ ->
+                if(!selected.add(i)) selected.remove(i)
+                count.text="${selected.size} kanal seçildi • OK ile işaretleyin"
+                (adapter as BaseAdapter).notifyDataSetChanged()
+            }
+        }
+        box.addView(lv,LinearLayout.LayoutParams(-1,dp(280)))
+        val dialog=AlertDialog.Builder(this).setTitle("Çoklu kanal sil")
+            .setView(box).setPositiveButton("Seçilenleri sil",null).setNegativeButton("İptal",null).create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            if(selected.isEmpty()) toast("Önce kanal seçin")
+            else { dialog.dismiss(); confirm(selected.toSet()) }
+        }
+        lv.requestFocus()
+    }
+    private fun deleteIptvSelection(a:List<Channel>,indices:Set<Int>,bucket:String?,fileId:String?,connectionId:String?) {
+        if(busy || indices.isEmpty()) return
+        if(bucket !in listOf("iptv","saved_iptv",null)) return
+        if(bucket==null && fileId==null && connectionId==null) return
+        closeVideo(); right?.removeAllViews(); busy=true
+        val oldFiles=files.toList(); val oldConnections=connections.toList()
+        val progress=AlertDialog.Builder(this).setMessage("Seçilen kanallar siliniyor...").setCancelable(false).create(); progress.show()
+        Thread {
+            var nextFiles:List<FileList>?=null
+            var nextConnections:List<Connection>?=null
+            val message=try {
+                val urls=indices.mapTo(HashSet<String>()) { a[it].url }
+                var removed=0
+                if(bucket!=null) {
+                    val database=db
+                    database.beginTransaction()
+                    try {
+                        for(url in urls) removed+=database.delete("ch","bucket=? AND url=?",arrayOf(bucket,url))
+                        database.setTransactionSuccessful()
+                    } finally { database.endTransaction() }
+                } else if(fileId!=null) {
+                    val updated=oldFiles.map { f ->
+                        if(f.id!=fileId) f else {
+                            val remaining=f.channels.filterNot { it.url in urls }; removed+=f.channels.size-remaining.size
+                            f.copy(channels=remaining)
+                        }
+                    }
+                    if(!storeFiles(updated)) error("Kayıt başarısız")
+                    nextFiles=updated
+                } else {
+                    val updated=oldConnections.map { c ->
+                        if(c.id!=connectionId) c else {
+                            val remaining=c.channels.filterNot { it.url in urls }; removed+=c.channels.size-remaining.size
+                            c.copy(channels=remaining)
+                        }
+                    }
+                    if(!storeConnections(updated)) error("Kayıt başarısız")
+                    nextConnections=updated
+                }
+                "$removed kanal silindi"
+            } catch(e:Exception) { "Silme işlemi başarısız" }
+            runOnUiThread {
+                busy=false
+                if(!isDestroyed && !isFinishing) {
+                    progress.dismiss()
+                    nextFiles?.let { files.clear(); files.addAll(it) }
+                    nextConnections?.let { connections.clear(); connections.addAll(it) }
+                    refreshDb(); render(); toast(message)
+                }
+            }
+        }.start()
     }
     private fun allIptv():List<Channel> = if(isPermanentIptv()) dbList("saved_iptv") else if(source==Source.FILE) files.firstOrNull { it.id==selectedFile }?.channels ?: emptyList() else connections.firstOrNull { it.id==selectedConnection && it.source==source }?.channels ?: emptyList()
     private fun active():List<Channel> = when(category) {
