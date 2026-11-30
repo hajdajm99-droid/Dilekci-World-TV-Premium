@@ -737,16 +737,34 @@ class MainActivity : Activity() {
         addContentView(f,FrameLayout.LayoutParams(-1,-1)); val pv=PlayerView(this).apply { useController=false }; f.addView(pv,FrameLayout.LayoutParams(-1,-1))
         val vod=category in listOf(cinema,series,docs) || (category==favorites && a[i].group in listOf(cinema,series,docs))
         val loadControl=androidx.media3.exoplayer.DefaultLoadControl.Builder()
-            .setBufferDurationsMs(if(vod) 30000 else 15000,if(vod) 90000 else 45000,1000,if(vod) 5000 else 3000)
-            .setTargetBufferBytes((if(vod) 64 else 32)*1024*1024).setPrioritizeTimeOverSizeThresholds(false).build()
+            .setBufferDurationsMs(if(vod) 30000 else 20000,if(vod) 90000 else 60000,1500,if(vod) 6000 else 5000)
+            .setTargetBufferBytes((if(vod) 64 else 40)*1024*1024).setPrioritizeTimeOverSizeThresholds(false).build()
         val p=ExoPlayer.Builder(this).setLoadControl(loadControl).build(); player=p; pv.player=p
-        p.addListener(object:Player.Listener { override fun onIsPlayingChanged(isPlaying:Boolean) { if(isPlaying) confirmed=true }; override fun onPlayerError(error:PlaybackException) { confirmed=false
-            if(error.errorCode in 2000..2002 && retryCount<3 && p.playWhenReady) {
-                retryCount++
-                val failedItem=p.currentMediaItem
-                retryHandler.postDelayed({ if(player===p && p.currentMediaItem==failedItem && p.playWhenReady && p.playerError!=null) p.prepare() }, 2500L*retryCount)
-            } else toast("Yayın açılamadı")
-        } })
+        p.addListener(object:Player.Listener {
+            override fun onIsPlayingChanged(isPlaying:Boolean) {
+                if(isPlaying) {
+                    confirmed=true
+                    val item=p.currentMediaItem
+                    retryHandler.removeCallbacksAndMessages(null)
+                    retryHandler.postDelayed({ if(player===p && p.currentMediaItem==item && p.isPlaying) retryCount=0 },30000L)
+                }
+            }
+            override fun onPlayerError(error:PlaybackException) {
+                confirmed=false
+                retryHandler.removeCallbacksAndMessages(null)
+                if((error.errorCode in 2000..2002 || error.errorCode==PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) && retryCount<3 && p.playWhenReady) {
+                    retryCount++
+                    val failedItem=p.currentMediaItem
+                    val behind=error.errorCode==PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW
+                    retryHandler.postDelayed({
+                        if(player===p && p.currentMediaItem==failedItem && p.playWhenReady && p.playerError!=null) {
+                            if(behind) p.seekToDefaultPosition()
+                            p.prepare()
+                        }
+                    }, 2500L*retryCount)
+                } else toast("Yayın açılamadı")
+            }
+        })
         play(i); f.requestFocus()
     }
     private fun play(i:Int) {
