@@ -326,11 +326,17 @@ class MainActivity : Activity() {
                 try {
                     val ids=database.rawQuery("SELECT id FROM ch WHERE bucket='iptv' ORDER BY $trialOrder",null).use { c -> LongArray(c.count).also { arr -> var i=0; while(c.moveToNext()) arr[i++]=c.getLong(0) } }
                     check(ids.size==expected)
-                    val moved=ids.filterIndexed { i,_ -> i in selected }
-                    val rest=ids.filterIndexed { i,_ -> i !in selected }.toMutableList()
-                    rest.addAll(position-1,moved)
+                    val moved=LongArray(selected.size)
+                    val rest=LongArray(ids.size-selected.size)
+                    var m=0; var r=0
+                    ids.forEachIndexed { i,id -> if(i in selected) moved[m++]=id else rest[r++]=id }
+                    val reordered=LongArray(ids.size)
+                    val offset=position-1
+                    rest.copyInto(reordered,0,0,offset)
+                    moved.copyInto(reordered,offset)
+                    rest.copyInto(reordered,offset+moved.size,offset)
                     database.delete("iptv_order",null,null)
-                    database.compileStatement("INSERT INTO iptv_order(channel_id,rank) VALUES(?,?)").use { stmt -> rest.forEachIndexed { i,id -> stmt.bindLong(1,id); stmt.bindLong(2,i.toLong()); stmt.executeInsert() } }
+                    database.compileStatement("INSERT INTO iptv_order(channel_id,rank) VALUES(?,?)").use { stmt -> reordered.forEachIndexed { i,id -> stmt.bindLong(1,id); stmt.bindLong(2,i.toLong()); stmt.executeInsert() } }
                     database.setTransactionSuccessful()
                 } finally { database.endTransaction() }; true
             } catch(e:Exception) { false }
@@ -1504,7 +1510,7 @@ class MainActivity : Activity() {
         if(countryFilter!=null) { where+=" AND country=?"; args.add(countryFilter) }
         if(groupFilter!=null) { where+=" AND ${savedGroupExpression(bucket)}=?"; args.add(groupFilter) }
         if(query.isNotBlank()) { where+=" AND instr(lower(name),lower(?))>0"; args.add(query) }
-        val order=if(bucket=="iptv") trialOrder else if(includeCache) "CASE WHEN bucket='cache' THEN 1 ELSE 0 END,id" else "id"
+        val order=if(bucket=="iptv" && db.rawQuery("SELECT 1 FROM iptv_order LIMIT 1",null).use { it.moveToFirst() }) trialOrder else if(includeCache) "CASE WHEN bucket='cache' THEN 1 ELSE 0 END,id" else "id"
         val ids=db.rawQuery("SELECT id FROM ch WHERE $where ORDER BY $order",args.toTypedArray()).use { c -> LongArray(c.count).also { a -> var i=0; while(c.moveToNext()) a[i++]=c.getLong(0) } }
         return object:AbstractList<Channel>() {
             override val size:Int get()=ids.size
