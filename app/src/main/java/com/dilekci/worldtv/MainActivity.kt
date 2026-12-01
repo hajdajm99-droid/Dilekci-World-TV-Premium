@@ -140,6 +140,8 @@ class MainActivity : Activity() {
         read("world_tv_saved","channels","").filter { it.country in codes && it.url.startsWith("https://") }.forEach { c -> if(channels.none { same(it,c) }) { channels.add(c); saved.add(c) } }
         initMoviePosters()
         db.execSQL("CREATE TABLE IF NOT EXISTS iptv_named(bucket TEXT PRIMARY KEY, title TEXT NOT NULL)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS iptv_order(channel_id INTEGER PRIMARY KEY, rank INTEGER NOT NULL)")
+        db.execSQL("CREATE TRIGGER IF NOT EXISTS iptv_order_cleanup AFTER DELETE ON ch WHEN OLD.bucket='iptv' BEGIN DELETE FROM iptv_order WHERE channel_id=OLD.id; END")
         loadWorldManagement()
         Source.values().filter { it!=Source.LEGACY }.forEach { lists.getValue(it).addAll(read("iptv_saved",it.key,"IPTV")) }
         loadConnections()
@@ -152,6 +154,7 @@ class MainActivity : Activity() {
         categories.forEach { c -> binding.sectionContainer.addView(item(c,17f) { select(c) }) }
         select(world); binding.sectionContainer.getChildAt(1)?.requestFocus()
         binding.root.background=GlobeArt(false)
+        if(state==null) showStartup()
     }
     private fun text(s:String)=TextView(this).apply { text=s; textSize=19f; setTextColor(-1); setPadding(dp(8),dp(8),dp(8),dp(8)) }
     private fun item(s:String,size:Float=19f,action:()->Unit)=text(s).apply { textSize=size; isFocusable=true; isClickable=true; setBackgroundResource(R.drawable.nav_item_background); setOnClickListener { action() } }
@@ -177,6 +180,8 @@ class MainActivity : Activity() {
             left.addView(item("🗑️ Çoklu kanal sil",16f) { chooseIptvDelete(true) })
             left.addView(item("Tüm kanalları sil",16f) { clearTrial(false) })
             left.addView(item("⚙️ Ayarlar",16f) { select(settings) })
+            left.addView(item("↕ Tek kanal taşı",16f) { chooseTrialMove(false) })
+            left.addView(item("↕ Çoklu kanal taşı",16f) { chooseTrialMove(true) })
         } else if(category==iptv) {
             val f=files.firstOrNull { it.id==selectedFile }
             binding.contentTitle.text=if(isPermanentIptv()) "Kaydedilen IPTV Kanalları" else if(source==Source.FILE) namedTitle() ?: f?.name ?: "IPTV" else connections.firstOrNull { it.id==selectedConnection }?.name ?: source.title
@@ -269,6 +274,68 @@ class MainActivity : Activity() {
             }
         }
         renderRight()
+    }
+    private val trialOrder = "CASE WHEN (SELECT rank FROM iptv_order WHERE channel_id=ch.id) IS NULL THEN 1 ELSE 0 END, (SELECT rank FROM iptv_order WHERE channel_id=ch.id), id"
+    private fun chooseTrialMove(multiple:Boolean) {
+        if(busy || screen!=null || category!=iptvTrial) return
+        val a=dbList("iptv")
+        if(a.isEmpty()) { toast("Kanal bulunamadı"); return }
+        val selected=HashSet<Int>()
+        fun destination() {
+            val max=a.size-selected.size+1
+            val e=input("Yeni sıra (1-$max)")
+            e.inputType=android.text.InputType.TYPE_CLASS_NUMBER
+            val d=AlertDialog.Builder(this).setTitle("${selected.size} kanal için yeni sıra").setView(e).setPositiveButton("Taşı",null).setNegativeButton("İptal",null).create()
+            d.show()
+            d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val pos=e.text.toString().toIntOrNull()
+                if(pos==null || pos !in 1..max) { toast("1-$max arasında sıra girin") }
+                else { d.dismiss(); AlertDialog.Builder(this).setMessage("${selected.size} kanal $pos. sıraya taşınsın mı?").setPositiveButton("Evet") { _,_ -> moveTrial(selected.toSet(),pos,a.size) }.setNegativeButton("Hayır",null).show() }
+            }
+        }
+        if(!multiple) {
+            val d=AlertDialog.Builder(this).setTitle("Taşınacak kanal").setNegativeButton("İptal",null).create()
+            val lv=channelList(a) { i -> selected.add(i); d.dismiss(); destination() }
+            d.setView(lv); d.show(); lv.requestFocus(); return
+        }
+        val box=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
+        val count=text("0 kanal seçildi • OK ile işaretleyin"); box.addView(count)
+        val lv=ListView(this).apply {
+            adapter=object:BaseAdapter() {
+                override fun getCount()=a.size
+                override fun getItem(position:Int)=a[position]
+                override fun getItemId(position:Int)=position.toLong()
+                override fun getView(position:Int,convertView:View?,parent:ViewGroup?):View {
+                    val v=convertView as? TextView ?: this@MainActivity.text("")
+                    v.text="${if(position in selected) "☑" else "☐"} ${position+1}. ${a[position].name}"; return v
+                }
+            }
+            setOnItemClickListener { _,_,i,_ -> if(!selected.add(i)) selected.remove(i); count.text="${selected.size} kanal seçildi"; (adapter as BaseAdapter).notifyDataSetChanged() }
+        }
+        box.addView(lv,LinearLayout.LayoutParams(-1,dp(280)))
+        val d=AlertDialog.Builder(this).setTitle("Çoklu kanal taşı").setView(box).setPositiveButton("Devam",null).setNegativeButton("İptal",null).create()
+        d.show(); d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { if(selected.isEmpty()) toast("Önce kanal seçin") else { d.dismiss(); destination() } }; lv.requestFocus()
+    }
+    private fun moveTrial(selected:Set<Int>,position:Int,expected:Int) {
+        if(busy || category!=iptvTrial) return
+        busy=true
+        val progress=AlertDialog.Builder(this).setMessage("Sıralama kaydediliyor...").setCancelable(false).create(); progress.show()
+        Thread {
+            val ok=try {
+                val database=db; database.beginTransaction()
+                try {
+                    val ids=database.rawQuery("SELECT id FROM ch WHERE bucket='iptv' ORDER BY $trialOrder",null).use { c -> LongArray(c.count).also { arr -> var i=0; while(c.moveToNext()) arr[i++]=c.getLong(0) } }
+                    check(ids.size==expected)
+                    val moved=ids.filterIndexed { i,_ -> i in selected }
+                    val rest=ids.filterIndexed { i,_ -> i !in selected }.toMutableList()
+                    rest.addAll(position-1,moved)
+                    database.delete("iptv_order",null,null)
+                    database.compileStatement("INSERT INTO iptv_order(channel_id,rank) VALUES(?,?)").use { stmt -> rest.forEachIndexed { i,id -> stmt.bindLong(1,id); stmt.bindLong(2,i.toLong()); stmt.executeInsert() } }
+                    database.setTransactionSuccessful()
+                } finally { database.endTransaction() }; true
+            } catch(e:Exception) { false }
+            runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { progress.dismiss(); if(ok) { trialQuery=""; render() }; toast(if(ok) "Sıralama kaydedildi" else "Taşıma başarısız; eski sıra korundu") } }
+        }.start()
     }
     private fun chooseIptvDelete(multiple:Boolean) {
         if(busy || screen!=null) { toast("İşlem devam ediyor"); return }
@@ -898,8 +965,8 @@ class MainActivity : Activity() {
                 try {
                     val before=bucketCount(bucket)
                     if(channel==null) {
-                        if(target==favorites) database.execSQL("INSERT OR IGNORE INTO ch(bucket,name,url,country,hls,grp) SELECT ?,name,url,country,hls,? FROM ch WHERE bucket=? ORDER BY id",arrayOf<Any>(bucket,iptvTrial,"iptv"))
-                        else database.execSQL("INSERT OR IGNORE INTO ch(bucket,name,url,country,hls,grp) SELECT ?,name,url,country,hls,grp FROM ch WHERE bucket=? ORDER BY id",arrayOf<Any>(bucket,"iptv"))
+                        if(target==favorites) database.execSQL("INSERT OR IGNORE INTO ch(bucket,name,url,country,hls,grp) SELECT ?,name,url,country,hls,? FROM ch WHERE bucket=? ORDER BY $trialOrder",arrayOf<Any>(bucket,iptvTrial,"iptv"))
+                        else database.execSQL("INSERT OR IGNORE INTO ch(bucket,name,url,country,hls,grp) SELECT ?,name,url,country,hls,grp FROM ch WHERE bucket=? ORDER BY $trialOrder",arrayOf<Any>(bucket,"iptv"))
                     } else { insertDb(bucket,channel) }
                     val after=bucketCount(bucket)
                     if(after>150000) throw ListLimit()
@@ -1301,10 +1368,23 @@ class MainActivity : Activity() {
     }
     private val idleHandler=android.os.Handler(android.os.Looper.getMainLooper())
     private var saver:View?=null
+    private var startup:View?=null
+    private val startupEnd=Runnable { dismissStartup() }
+    private fun showStartup() {
+        val v=View(this).apply { background=GlobeArt(true); isClickable=true; isFocusableInTouchMode=true; setOnClickListener { dismissStartup() } }
+        startup=v; addContentView(v,FrameLayout.LayoutParams(-1,-1)); v.requestFocus()
+        idleHandler.postDelayed(startupEnd,25000L)
+    }
+    private fun dismissStartup() {
+        idleHandler.removeCallbacks(startupEnd)
+        val v=startup ?: return
+        startup=null; v.background=null; (v.parent as? ViewGroup)?.removeView(v)
+        binding.sectionContainer.getChildAt(1)?.requestFocus(); scheduleSaver()
+    }
     private var resumed=false
     private var wakeKey=-1
     private val idleTask=Runnable {
-        if(resumed && hasWindowFocus() && screen==null && !busy && !trialBusy && saver==null) {
+        if(resumed && hasWindowFocus() && screen==null && !busy && !trialBusy && saver==null && startup==null) {
             val v=View(this).apply { background=GlobeArt(true); isClickable=true; setOnClickListener { dismissSaver(); scheduleSaver() } }
             saver=v; addContentView(v,FrameLayout.LayoutParams(-1,-1))
         } else if(resumed) scheduleSaver()
@@ -1314,7 +1394,7 @@ class MainActivity : Activity() {
     override fun onResume() { super.onResume(); resumed=true; scheduleSaver() }
     override fun onWindowFocusChanged(hasFocus:Boolean) { super.onWindowFocusChanged(hasFocus); if(hasFocus) scheduleSaver() else { idleHandler.removeCallbacks(idleTask); dismissSaver() } }
     override fun onUserInteraction() { super.onUserInteraction(); scheduleSaver() }
-    override fun onPause() { resumed=false; idleHandler.removeCallbacks(idleTask); dismissSaver(); wakeKey=-1; saveMoviePosition(); super.onPause() }
+    override fun onPause() { resumed=false; dismissStartup(); idleHandler.removeCallbacks(idleTask); dismissSaver(); wakeKey=-1; saveMoviePosition(); super.onPause() }
     override fun onTrimMemory(level:Int) { super.onTrimMemory(level); if(level>=10) posterCache.evictAll() }
     private inner class GlobeArt(private val animated:Boolean):android.graphics.drawable.Drawable() {
         private val paint=android.graphics.Paint(3)
@@ -1344,6 +1424,10 @@ class MainActivity : Activity() {
         override fun getOpacity():Int = android.graphics.PixelFormat.OPAQUE
     }
     override fun dispatchKeyEvent(event:KeyEvent):Boolean {
+        if(startup!=null) {
+            if(event.action==KeyEvent.ACTION_DOWN && event.keyCode in listOf(KeyEvent.KEYCODE_DPAD_CENTER,KeyEvent.KEYCODE_ENTER,KeyEvent.KEYCODE_BACK)) { wakeKey=event.keyCode; dismissStartup() }
+            return true
+        }
         if(saver!=null) { wakeKey=if(event.action==KeyEvent.ACTION_DOWN) event.keyCode else -1; dismissSaver(); scheduleSaver(); return true }
         if(event.keyCode==wakeKey) { if(event.action==KeyEvent.ACTION_UP) wakeKey=-1; return true }
         scheduleSaver()
@@ -1372,7 +1456,7 @@ class MainActivity : Activity() {
             if(event.action==KeyEvent.ACTION_DOWN) when(event.keyCode) { KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT -> { side(); return true }; KeyEvent.KEYCODE_BACK -> { if(panel!=null) hideSide() else { closeVideo(); render(); binding.sectionContainer.getChildAt(categories.indexOf(if(category==trial) settings else category))?.requestFocus() }; return true } }
         }; if(screen==null && category==iptv && source==Source.FILE && selectedFile!=null && event.keyCode==KeyEvent.KEYCODE_BACK && event.action==KeyEvent.ACTION_DOWN) { selectedFile=null; renderRight(); right?.getChildAt(1)?.requestFocus(); return true }; return super.dispatchKeyEvent(event)
     }
-    override fun onDestroy() { idleHandler.removeCallbacksAndMessages(null); dismissSaver(); posterPool.shutdownNow(); posterCache.evictAll(); closeVideo(); super.onDestroy() }
+    override fun onDestroy() { dismissStartup(); idleHandler.removeCallbacksAndMessages(null); dismissSaver(); posterPool.shutdownNow(); posterCache.evictAll(); closeVideo(); super.onDestroy() }
 
     private val dbHelper by lazy {
         object: android.database.sqlite.SQLiteOpenHelper(this, "dilekci_trial_v2.db", null, 1) {
@@ -1420,7 +1504,7 @@ class MainActivity : Activity() {
         if(countryFilter!=null) { where+=" AND country=?"; args.add(countryFilter) }
         if(groupFilter!=null) { where+=" AND ${savedGroupExpression(bucket)}=?"; args.add(groupFilter) }
         if(query.isNotBlank()) { where+=" AND instr(lower(name),lower(?))>0"; args.add(query) }
-        val order=if(includeCache) "CASE WHEN bucket='cache' THEN 1 ELSE 0 END,id" else "id"
+        val order=if(bucket=="iptv") trialOrder else if(includeCache) "CASE WHEN bucket='cache' THEN 1 ELSE 0 END,id" else "id"
         val ids=db.rawQuery("SELECT id FROM ch WHERE $where ORDER BY $order",args.toTypedArray()).use { c -> LongArray(c.count).also { a -> var i=0; while(c.moveToNext()) a[i++]=c.getLong(0) } }
         return object:AbstractList<Channel>() {
             override val size:Int get()=ids.size
