@@ -34,7 +34,10 @@ class MainActivity : Activity() {
     private val favorites = "⭐ Favoriler"
     private var favoriteGroup: String? = null
     private fun playbackCategory() = if(category==favorites) playing.getOrNull(current)?.group ?: favorites else category
-    private fun playbackVod() = playbackCategory() in listOf(cinema,series,docs)
+    private val liveGroupPrefix = "Canlı TV • "
+    private fun isMarkedLive(c:Channel) = c.group.startsWith(liveGroupPrefix)
+    private fun channelVod(c:Channel):Boolean = !isMarkedLive(c) && (if(category==favorites) c.group else category) in listOf(cinema,series,docs)
+    private fun playbackVod() = playing.getOrNull(current)?.let { channelVod(it) } ?: false
     private fun isVod() = category==cinema || category==series || category==docs
     private fun vodBucket() = when(category) { series->"saved_series"; docs->"saved_docs"; else->"saved_movies" }
     private fun vodName() = when(category) { series->"Dizi"; docs->"Belgesel"; else->"Film" }
@@ -143,6 +146,7 @@ class MainActivity : Activity() {
         db.execSQL("CREATE TABLE IF NOT EXISTS iptv_order(channel_id INTEGER PRIMARY KEY, rank INTEGER NOT NULL)")
         db.execSQL("CREATE TRIGGER IF NOT EXISTS iptv_order_cleanup AFTER DELETE ON ch WHEN OLD.bucket='iptv' BEGIN DELETE FROM iptv_order WHERE channel_id=OLD.id; END")
         loadWorldManagement()
+        loadFinalPackage()
         Source.values().filter { it!=Source.LEGACY }.forEach { lists.getValue(it).addAll(read("iptv_saved",it.key,"IPTV")) }
         loadConnections()
         migrateDb("world", "ZZ")
@@ -480,7 +484,14 @@ class MainActivity : Activity() {
         else r.addView(channelList(a) { openVideo(it,a) },LinearLayout.LayoutParams(-1,0,1f))
     }
     private fun renderMovies(r:LinearLayout) {
-        val a=active()
+        val all=active()
+        val live=all.filter { isMarkedLive(it) }
+        val a=if(live.isEmpty()) all else all.filterNot { isMarkedLive(it) }
+        if(live.isNotEmpty()) {
+            r.addView(text("CANLI TV • ${live.size}"))
+            r.addView(channelList(live) { openVideo(it,live) },LinearLayout.LayoutParams(-1,0,1f))
+            if(a.isEmpty()) return
+        }
         r.addView(text("${when(category) { series->"DİZİLER"; docs->"BELGESELLER"; else->"FİLMLER" }} • ${a.size}"))
         if(a.isEmpty()) { r.addView(text("Henüz kayıt yok. İzinli listenizi ekleyin.")); return }
         val grid=GridView(this).apply {
@@ -805,10 +816,14 @@ class MainActivity : Activity() {
         else { p.play(); showPlaybackOverlay("▶","Oynatılıyor") }
     }
     private fun openVideo(i:Int,displayed:List<Channel>) {
-        val a=displayed; if(i !in a.indices) return; closeVideo(); playing=a
+        if(i !in displayed.indices) return
+        val selected=displayed[i]
+        val vod=channelVod(selected)
+        val a=if(category==favorites || isVod()) displayed.filter { channelVod(it)==vod } else displayed
+        val selectedIndex=a.indexOf(selected); if(selectedIndex<0) return
+        closeVideo(); playing=a; current=-1
         val f=FrameLayout(this).apply { setBackgroundColor(0xFF000000.toInt()); isFocusable=true; isFocusableInTouchMode=true }; screen=f
         addContentView(f,FrameLayout.LayoutParams(-1,-1)); val pv=PlayerView(this).apply { useController=false }; f.addView(pv,FrameLayout.LayoutParams(-1,-1))
-        val vod=category in listOf(cinema,series,docs) || (category==favorites && a[i].group in listOf(cinema,series,docs))
         val loadControl=androidx.media3.exoplayer.DefaultLoadControl.Builder()
             .setBufferDurationsMs(if(vod) 30000 else 20000,if(vod) 90000 else 60000,1500,if(vod) 6000 else 5000)
             .setTargetBufferBytes((if(vod) 64 else 40)*1024*1024).setPrioritizeTimeOverSizeThresholds(false).build()
@@ -838,7 +853,7 @@ class MainActivity : Activity() {
                 } else toast("Yayın açılamadı")
             }
         })
-        play(i); f.requestFocus()
+        play(selectedIndex); f.requestFocus()
     }
     private fun play(i:Int) {
         val c=playing.getOrNull(i) ?: return
@@ -871,7 +886,7 @@ class MainActivity : Activity() {
     }
     private fun offerFavorite() {
         val c=playing.getOrNull(current) ?: return
-        val origin=category
+        val origin=if(isMarkedLive(c)) liveGroupPrefix+category else category
         AlertDialog.Builder(this).setTitle(favorites).setMessage("${c.name} Favorilere eklensin mi? Orijinal kayıt korunur.")
             .setPositiveButton("Ekle") { _,_ -> savePermanent(favorites,c.copy(group=origin)) }.setNegativeButton("İptal",null).show()
     }
@@ -1002,6 +1017,63 @@ class MainActivity : Activity() {
             }.setNegativeButton("İptal",null).show()
     }
     private val worldPrefs get() = getSharedPreferences("world_management_v1",MODE_PRIVATE)
+    // FINAL: seed each permanent category once, in the same transaction as its marker.
+    private fun seedFinalCategoryOnce(bucket:String, items:List<Channel>) {
+        require(bucket in listOf("saved_tr","saved_movies","saved_series","saved_docs","saved_sports","saved_news"))
+        if(items.isEmpty()) return
+        db.beginTransaction()
+        try {
+            db.execSQL("CREATE TABLE IF NOT EXISTS final_seed_v1(bucket TEXT PRIMARY KEY)")
+            val done=db.rawQuery("SELECT 1 FROM final_seed_v1 WHERE bucket=?",arrayOf(bucket)).use { it.moveToFirst() }
+            if(!done) {
+                items.forEach { c -> insertDb(bucket,c) }
+                db.execSQL("INSERT INTO final_seed_v1(bucket) VALUES(?)",arrayOf<Any>(bucket))
+            }
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+    }
+    // World channels and their marker are committed together in existing preferences.
+    private fun seedFinalWorldOnce(items:List<Channel>):Boolean {
+        if(items.isEmpty() || worldPrefs.getBoolean("final_seed_v1",false)) return true
+        val next=channels.toMutableList()
+        val urls=next.map { it.url }.toHashSet()
+        items.forEach { c -> if(urls.add(c.url)) next.add(c) }
+        val a=JSONArray()
+        next.forEach { c -> a.put(JSONObject().put("name",c.name).put("url",c.url).put("country",c.country).put("hls",c.hls).put("group",c.group)) }
+        if(!worldPrefs.edit().putString("channels",a.toString()).putBoolean("final_seed_v1",true).commit()) return false
+        channels.clear(); channels.addAll(next); saved.clear(); saved.addAll(next)
+        return true
+    }
+    // Load only the separately reviewed, bundled channel package. No network import.
+    private fun loadFinalPackage() {
+        try {
+            val raw=assets.open("final_channels_v1.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val root=JSONObject(raw)
+            require(root.getInt("version")==1)
+            val buckets=listOf("world","saved_tr","saved_movies","saved_series","saved_docs","saved_sports","saved_news")
+            val parsed=buckets.associateWith { bucket ->
+                val rows=root.getJSONArray(bucket)
+                val result=ArrayList<Channel>()
+                val seen=HashSet<String>()
+                for(i in 0 until rows.length()) {
+                    val row=rows.getJSONObject(i)
+                    val name=row.getString("name").trim()
+                    val url=row.getString("url").trim()
+                    val country=row.getString("country").uppercase(Locale.ROOT)
+                    val uri=android.net.Uri.parse(url)
+                    require(name.isNotBlank() && uri.scheme=="https" && !uri.host.isNullOrBlank() && country in codes)
+                    if(seen.add(url)) result.add(Channel(name,url,country,row.optBoolean("hls",true),liveGroupPrefix+countryName(country)))
+                }
+                result
+            }
+            if(!seedFinalWorldOnce(parsed.getValue("world"))) error("World seed failed")
+            buckets.filter { it!="world" }.forEach { seedFinalCategoryOnce(it,parsed.getValue(it)) }
+        } catch(e:java.io.FileNotFoundException) {
+            // No approved package bundled yet; leave existing data untouched.
+        } catch(e:Exception) {
+            android.util.Log.e("FinalChannels","Bundled package could not be loaded",e)
+        }
+    }
     private fun loadWorldManagement() {
         if(worldPrefs.contains("channels")) {
             val a=read("world_management_v1","channels","")
