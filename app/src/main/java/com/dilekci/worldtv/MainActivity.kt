@@ -103,7 +103,7 @@ class MainActivity : Activity() {
     private var importedIptvCount = 0
     private var trialQuery = ""
     private var trialCountry = "ALL"
-    private fun worldTrials(): List<Channel> = dbList("world", includeCache=true)
+    private fun worldTrialCount(): Int = db.rawQuery("SELECT count(*) FROM ch WHERE (bucket=? OR (bucket='cache' AND NOT EXISTS (SELECT 1 FROM ch AS w WHERE w.bucket='world' AND w.url=ch.url)))",arrayOf("world")).use { it.moveToFirst(); it.getInt(0) }
     private fun searchTrial() {
         val e=input(if(isVod()) "${vodName()} adı" else "Kanal adı"); e.setText(trialQuery)
         AlertDialog.Builder(this).setTitle(if(isVod()) "${vodName()} ara" else "Kanal ara").setView(e).setPositiveButton("Ara") { _,_ -> trialQuery=e.text.toString().trim(); renderRight() }.setNegativeButton("İptal",null).show()
@@ -253,9 +253,9 @@ class MainActivity : Activity() {
             left.addView(item("Tüm Kanallar",16f) { trialQuery=""; renderRight() })
             left.addView(item("🔍 Kanal ara",16f) { searchTrial() })
         } else {
-            val all=if(category==trial) worldTrials() else channels; val collator=Collator.getInstance(tr)
-            val countries=(if(category==trial) dbCountries() else all.map { it.country }.distinct()).sortedWith { a,b -> collator.compare(countryName(a),countryName(b)) }
-            binding.contentDescription.text=if(trialBusy && category==trial) "${all.size} kanal • Liste güncelleniyor..." else "${all.size} kanal • ${countries.size} ülke" + if(category==trial) " • Kaydetmek için OK uzun basın" else ""
+            val total=if(category==trial) worldTrialCount() else channels.size; val collator=Collator.getInstance(tr)
+            val countries=(if(category==trial) dbCountries() else channels.map { it.country }.distinct()).sortedWith { a,b -> collator.compare(countryName(a),countryName(b)) }
+            binding.contentDescription.text=if(trialBusy && category==trial) "$total kanal • Liste güncelleniyor..." else "$total kanal • ${countries.size} ülke" + if(category==trial) " • Kaydetmek için OK uzun basın" else ""
             if(category==trial) {
                 left.addView(item("M3U URL ile Deneme",16f) { m3uTrial(true) })
                 left.addView(item("📂 Dosya yükle",16f) { chooseImportCountry { c -> pendingWorldCountry=c; pickFile(502) } })
@@ -1027,7 +1027,8 @@ class MainActivity : Activity() {
             }.setNegativeButton("İptal",null).show()
     }
     private fun pickManagedCountry(isTrial:Boolean,action:(String)->Unit) {
-        val options=(if(isTrial) dbCountries() else channels.map { it.country }.distinct()).sortedWith { a,b -> Collator.getInstance(tr).compare(countryName(a),countryName(b)) }
+        val collator=Collator.getInstance(tr)
+        val options=(if(isTrial) dbCountries() else channels.map { it.country }.distinct()).sortedWith { a,b -> collator.compare(countryName(a),countryName(b)) }
         if(options.isEmpty()) { toast("Kanal bulunamadı"); return }
         AlertDialog.Builder(this).setTitle("Ülke seçin").setItems(options.map { "${flag(it)} ${countryName(it)}" }.toTypedArray()) { _,i -> action(options[i]) }.setNegativeButton("İptal",null).show()
     }
@@ -1286,7 +1287,8 @@ class MainActivity : Activity() {
     }
     private var pendingWorldCountry:String?=null
     private fun chooseImportCountry(action:(String?)->Unit) {
-        val options=codes.sortedWith { a,b -> Collator.getInstance(tr).compare(countryName(a),countryName(b)) }
+        val collator=Collator.getInstance(tr)
+        val options=codes.sortedWith { a,b -> collator.compare(countryName(a),countryName(b)) }
         AlertDialog.Builder(this).setTitle("Ülke belirleme yöntemi")
             .setItems(arrayOf("Otomatik ülke tanıma","Elle ülke seçme")) { _,i ->
                 if(i==0) action(null) else AlertDialog.Builder(this).setTitle("Ülke seçin")
@@ -1350,7 +1352,7 @@ class MainActivity : Activity() {
         persistFiles(files.filter { it.id!=f.id }+f)
     }
     private fun loadTrials() {
-        if(trialBusy) return; trialBusy=true; binding.contentDescription.text="${worldTrials().size} kanal • Liste güncelleniyor..."
+        if(trialBusy) return; trialBusy=true; binding.contentDescription.text="${worldTrialCount()} kanal • Liste güncelleniyor..."
         Thread { try {
             val body=fetch("https://iptv-org.github.io/iptv/index.country.m3u").first; val result=mutableListOf<Channel>(); var name=""; var code:String?=null
             val aliases=mapOf("United States" to "US","United Kingdom" to "GB","South Korea" to "KR","Turkey" to "TR","Türkiye" to "TR","Czech Republic" to "CZ")
@@ -1517,10 +1519,20 @@ class MainActivity : Activity() {
             private val cache=android.util.LruCache<Long,Channel>(200)
             override fun get(index:Int):Channel {
                 val id=ids[index]; cache.get(id)?.let { return it }
-                return db.rawQuery("SELECT name,url,country,hls,grp FROM ch WHERE id=?",arrayOf(id.toString())).use { c ->
-                    if(!c.moveToFirst()) throw IndexOutOfBoundsException("Channel removed")
-                    Channel(c.getString(0),c.getString(1),c.getString(2),c.getInt(3)!=0,c.getString(4)).also { cache.put(id,it) }
+                val start=(index/32)*32
+                val end=minOf(start+32,ids.size)
+                val batch=Array(end-start) { ids[start+it].toString() }
+                val placeholders=batch.joinToString(",") { "?" }
+                var requested:Channel?=null
+                db.rawQuery("SELECT id,name,url,country,hls,grp FROM ch WHERE id IN ($placeholders)",batch).use { c ->
+                    while(c.moveToNext()) {
+                        val rowId=c.getLong(0)
+                        val channel=Channel(c.getString(1),c.getString(2),c.getString(3),c.getInt(4)!=0,c.getString(5))
+                        cache.put(rowId,channel)
+                        if(rowId==id) requested=channel
+                    }
                 }
+                return requested ?: throw IndexOutOfBoundsException("Channel removed")
             }
         }
     }
