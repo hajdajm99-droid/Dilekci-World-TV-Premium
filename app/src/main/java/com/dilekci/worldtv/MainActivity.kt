@@ -82,6 +82,7 @@ class MainActivity : Activity() {
     private var trialRefreshed = false
     private val retryHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var retryCount = 0
+    private val stallHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val tr = Locale("tr","TR")
     private val codes = Locale.getISOCountries().toSet()
     private val saved = mutableListOf<Channel>()
@@ -814,7 +815,7 @@ class MainActivity : Activity() {
     }
     private fun togglePlayback(p:ExoPlayer) {
         if(p.playWhenReady) { p.pause(); showPlaybackOverlay("⏸","Duraklatıldı") }
-        else { p.play(); showPlaybackOverlay("▶","Oynatılıyor") }
+        else { if(p.playerError!=null) { retryCount=0; p.prepare() }; p.play(); showPlaybackOverlay("▶","Oynatılıyor") }
     }
     private fun openVideo(i:Int,displayed:List<Channel>) {
         if(i !in displayed.indices) return
@@ -826,11 +827,31 @@ class MainActivity : Activity() {
         val f=FrameLayout(this).apply { setBackgroundColor(0xFF000000.toInt()); isFocusable=true; isFocusableInTouchMode=true }; screen=f
         addContentView(f,FrameLayout.LayoutParams(-1,-1)); val pv=PlayerView(this).apply { useController=false }; f.addView(pv,FrameLayout.LayoutParams(-1,-1))
         val loadControl=androidx.media3.exoplayer.DefaultLoadControl.Builder()
-            .setBufferDurationsMs(if(vod) 30000 else 20000,if(vod) 90000 else 60000,1500,if(vod) 6000 else 5000)
+            .setBufferDurationsMs(if(vod) 30000 else 25000,if(vod) 60000 else 45000,2000,if(vod) 6000 else 5000)
             .setTargetBufferBytes((if(vod) 64 else 40)*1024*1024).setPrioritizeTimeOverSizeThresholds(false).build()
         val p=ExoPlayer.Builder(this).setLoadControl(loadControl).build(); player=p; pv.player=p
         p.addListener(object:Player.Listener {
+            private fun watchBuffering() {
+                stallHandler.removeCallbacksAndMessages(null)
+                if(player!==p || !p.playWhenReady || p.playbackState!=Player.STATE_BUFFERING) return
+                val item=p.currentMediaItem
+                stallHandler.postDelayed({
+                    if(player===p && p.currentMediaItem===item && p.playWhenReady && p.playbackState==Player.STATE_BUFFERING) {
+                        if(retryCount<3) {
+                            retryCount++
+                            val position=p.currentPosition.coerceAtLeast(0L)
+                            p.stop()
+                            if(vod) p.seekTo(position) else p.seekToDefaultPosition()
+                            p.prepare()
+                        } else toast("Yayın yanıt vermiyor; başka kanal deneyin")
+                    }
+                }, 30000L)
+            }
+            override fun onPlaybackStateChanged(playbackState:Int) { watchBuffering() }
+            override fun onMediaItemTransition(mediaItem:MediaItem?,reason:Int) { watchBuffering() }
+            override fun onPlayWhenReadyChanged(playWhenReady:Boolean,reason:Int) { watchBuffering() }
             override fun onIsPlayingChanged(isPlaying:Boolean) {
+                if(!isPlaying && p.playerError==null) retryHandler.removeCallbacksAndMessages(null)
                 if(isPlaying) {
                     confirmed=true
                     val item=p.currentMediaItem
@@ -839,6 +860,7 @@ class MainActivity : Activity() {
                 }
             }
             override fun onPlayerError(error:PlaybackException) {
+                stallHandler.removeCallbacksAndMessages(null)
                 confirmed=false
                 retryHandler.removeCallbacksAndMessages(null)
                 if((error.errorCode in 2000..2002 || error.errorCode==PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) && retryCount<3 && p.playWhenReady) {
@@ -860,7 +882,7 @@ class MainActivity : Activity() {
         val c=playing.getOrNull(i) ?: return
         val p=player ?: return
         if(i==current && p.currentMediaItem?.localConfiguration?.uri?.toString()==c.url && p.playerError==null && p.playbackState!=Player.STATE_IDLE && p.playbackState!=Player.STATE_ENDED) { p.play(); return }
-        saveMoviePosition(); current=i; if(playbackVod() && panel!=null) hideSide(); confirmed=false; retryCount=0; retryHandler.removeCallbacksAndMessages(null)
+        saveMoviePosition(); current=i; if(playbackVod() && panel!=null) hideSide(); confirmed=false; retryCount=0; retryHandler.removeCallbacksAndMessages(null); stallHandler.removeCallbacksAndMessages(null)
         val m=MediaItem.Builder().setUri(c.url); if(c.hls) m.setMimeType(MimeTypes.APPLICATION_M3U8)
         try { p.apply { setMediaItem(m.build()); if(playbackVod()) { val pos=moviePrefs.getLong(c.url,0L); if(pos>0) seekTo(pos) }; prepare(); playWhenReady=true } } catch(e:Exception) { toast("Yayın açılamadı") }
     }
@@ -871,7 +893,7 @@ class MainActivity : Activity() {
         val lv=channelList(playing) { i->play(i) }; p.addView(lv,LinearLayout.LayoutParams(-1,0,1f)); lv.requestFocus(); lv.setSelection(current)
     }
     private fun hideSide() { panel?.let { (it.parent as? FrameLayout)?.removeView(it) }; panel=null; screen?.requestFocus() }
-    private fun closeVideo() { hidePlaybackOverlay(); saveMoviePosition(); retryHandler.removeCallbacksAndMessages(null); hideSide(); player?.release(); player=null; screen?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }; screen=null; playing=emptyList(); confirmed=false }
+    private fun closeVideo() { hidePlaybackOverlay(); saveMoviePosition(); retryHandler.removeCallbacksAndMessages(null); stallHandler.removeCallbacksAndMessages(null); hideSide(); player?.release(); player=null; screen?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }; screen=null; playing=emptyList(); confirmed=false }
     private fun saveTrial() {
         if(category==favorites) { toast("Kanal zaten Favoriler bölümünde"); return }
         if(category!=trial && category!=iptvTrial) { offerFavorite(); return }
