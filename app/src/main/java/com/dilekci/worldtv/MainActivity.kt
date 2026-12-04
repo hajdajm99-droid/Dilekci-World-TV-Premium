@@ -147,6 +147,7 @@ class MainActivity : Activity() {
         db.execSQL("CREATE TRIGGER IF NOT EXISTS iptv_order_cleanup AFTER DELETE ON ch WHEN OLD.bucket='iptv' BEGIN DELETE FROM iptv_order WHERE channel_id=OLD.id; END")
         loadWorldManagement()
         loadFinalPackage()
+        loadFinalPackage(2)
         Source.values().filter { it!=Source.LEGACY }.forEach { lists.getValue(it).addAll(read("iptv_saved",it.key,"IPTV")) }
         loadConnections()
         migrateDb("world", "ZZ")
@@ -1018,38 +1019,38 @@ class MainActivity : Activity() {
     }
     private val worldPrefs get() = getSharedPreferences("world_management_v1",MODE_PRIVATE)
     // FINAL: seed each permanent category once, in the same transaction as its marker.
-    private fun seedFinalCategoryOnce(bucket:String, items:List<Channel>) {
+    private fun seedFinalCategoryOnce(bucket:String, items:List<Channel>, version:Int) {
         require(bucket in listOf("saved_tr","saved_movies","saved_series","saved_docs","saved_sports","saved_news"))
         if(items.isEmpty()) return
         db.beginTransaction()
         try {
-            db.execSQL("CREATE TABLE IF NOT EXISTS final_seed_v1(bucket TEXT PRIMARY KEY)")
-            val done=db.rawQuery("SELECT 1 FROM final_seed_v1 WHERE bucket=?",arrayOf(bucket)).use { it.moveToFirst() }
+            db.execSQL("CREATE TABLE IF NOT EXISTS final_seed_v$version(bucket TEXT PRIMARY KEY)")
+            val done=db.rawQuery("SELECT 1 FROM final_seed_v$version WHERE bucket=?",arrayOf(bucket)).use { it.moveToFirst() }
             if(!done) {
                 items.forEach { c -> insertDb(bucket,c) }
-                db.execSQL("INSERT INTO final_seed_v1(bucket) VALUES(?)",arrayOf<Any>(bucket))
+                db.execSQL("INSERT INTO final_seed_v$version(bucket) VALUES(?)",arrayOf<Any>(bucket))
             }
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
     }
     // World channels and their marker are committed together in existing preferences.
-    private fun seedFinalWorldOnce(items:List<Channel>):Boolean {
-        if(items.isEmpty() || worldPrefs.getBoolean("final_seed_v1",false)) return true
+    private fun seedFinalWorldOnce(items:List<Channel>, version:Int):Boolean {
+        if(items.isEmpty() || worldPrefs.getBoolean("final_seed_v$version",false)) return true
         val next=channels.toMutableList()
         val urls=next.map { it.url }.toHashSet()
         items.forEach { c -> if(urls.add(c.url)) next.add(c) }
         val a=JSONArray()
         next.forEach { c -> a.put(JSONObject().put("name",c.name).put("url",c.url).put("country",c.country).put("hls",c.hls).put("group",c.group)) }
-        if(!worldPrefs.edit().putString("channels",a.toString()).putBoolean("final_seed_v1",true).commit()) return false
+        if(!worldPrefs.edit().putString("channels",a.toString()).putBoolean("final_seed_v$version",true).commit()) return false
         channels.clear(); channels.addAll(next); saved.clear(); saved.addAll(next)
         return true
     }
     // Load only the separately reviewed, bundled channel package. No network import.
-    private fun loadFinalPackage() {
+    private fun loadFinalPackage(version:Int = 1) {
         try {
-            val raw=assets.open("final_channels_v1.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val raw=assets.open("final_channels_v$version.json").bufferedReader(Charsets.UTF_8).use { it.readText() }
             val root=JSONObject(raw)
-            require(root.getInt("version")==1)
+            require(root.getInt("version")==version)
             val buckets=listOf("world","saved_tr","saved_movies","saved_series","saved_docs","saved_sports","saved_news")
             val parsed=buckets.associateWith { bucket ->
                 val rows=root.getJSONArray(bucket)
@@ -1066,8 +1067,8 @@ class MainActivity : Activity() {
                 }
                 result
             }
-            if(!seedFinalWorldOnce(parsed.getValue("world"))) error("World seed failed")
-            buckets.filter { it!="world" }.forEach { seedFinalCategoryOnce(it,parsed.getValue(it)) }
+            if(!seedFinalWorldOnce(parsed.getValue("world"),version)) error("World seed failed")
+            buckets.filter { it!="world" }.forEach { seedFinalCategoryOnce(it,parsed.getValue(it),version) }
         } catch(e:java.io.FileNotFoundException) {
             // No approved package bundled yet; leave existing data untouched.
         } catch(e:Exception) {
