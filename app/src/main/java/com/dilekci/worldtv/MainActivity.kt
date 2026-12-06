@@ -141,6 +141,8 @@ class MainActivity : Activity() {
         initMoviePosters()
         db.execSQL("CREATE INDEX IF NOT EXISTS ch_bucket_id_v4 ON ch(bucket,id)")
         db.execSQL("CREATE TABLE IF NOT EXISTS iptv_named(bucket TEXT PRIMARY KEY, title TEXT NOT NULL)")
+        db.execSQL("CREATE TABLE IF NOT EXISTS category_order(channel_id INTEGER PRIMARY KEY, rank INTEGER NOT NULL)")
+        db.execSQL("CREATE TRIGGER IF NOT EXISTS category_order_cleanup AFTER DELETE ON ch BEGIN DELETE FROM category_order WHERE channel_id=OLD.id; END")
         db.execSQL("CREATE TABLE IF NOT EXISTS iptv_order(channel_id INTEGER PRIMARY KEY, rank INTEGER NOT NULL)")
         db.execSQL("CREATE TRIGGER IF NOT EXISTS iptv_order_cleanup AFTER DELETE ON ch WHEN OLD.bucket='iptv' BEGIN DELETE FROM iptv_order WHERE channel_id=OLD.id; END")
         loadWorldManagement()
@@ -198,8 +200,8 @@ class MainActivity : Activity() {
             left.addView(item("Kaydedilen IPTV Kanalları",16f) { source=Source.FILE; selectedFile=permanentIptvId; group="Tüm Kanallar"; render() })
             left.addView(item("🗑️ Tek kanal sil",16f) { chooseIptvDelete(false) })
             left.addView(item("🗑️ Çoklu kanal sil",16f) { chooseIptvDelete(true) })
-            left.addView(item("↔ Türkiye'ye tek kanal taşı",16f) { chooseCategoryMove(false) })
-            left.addView(item("↔ Türkiye'ye çoklu kanal taşı",16f) { chooseCategoryMove(true) })
+            left.addView(item("↕ Tek kanal taşı",16f) { chooseCategoryMove(false) })
+            left.addView(item("↕ Çoklu kanal taşı",16f) { chooseCategoryMove(true) })
             groups.forEach { g -> left.addView(item(g,16f) { group=g; renderRight() }) }
         } else if(category==favorites) {
             binding.contentDescription.text="${bucketCount("saved_favorites")} favori"
@@ -228,8 +230,8 @@ class MainActivity : Activity() {
             left.addView(item("M3U Türkiye URL",16f) { turkeyUrl() })
             left.addView(item("Yayın adresini değiştir",16f) { chooseTurkeyEdit() })
             left.addView(item("🗑️ Kanal sil",16f) { manageSavedCategory(turkey) })
-            left.addView(item("↔ IPTV'ye tek kanal taşı",16f) { chooseCategoryMove(false) })
-            left.addView(item("↔ IPTV'ye çoklu kanal taşı",16f) { chooseCategoryMove(true) })
+            left.addView(item("↕ Tek kanal taşı",16f) { chooseCategoryMove(false) })
+            left.addView(item("↕ Çoklu kanal taşı",16f) { chooseCategoryMove(true) })
             left.addView(text("TÜRKİYE KATEGORİLERİ"))
             val groups=db.rawQuery("SELECT DISTINCT ${savedGroupExpression("saved_tr")} FROM ch WHERE bucket=?",arrayOf("saved_tr")).use { c -> mutableListOf<String>().apply { while(c.moveToNext()) add(c.getString(0)) } }
             (listOf("Ulusal", "Yerel", "Haber", "Spor", "Müzik", "Çocuk")+groups.sortedWith(Collator.getInstance(tr))).distinct().forEach { g -> left.addView(item(g,16f) { turkeyGroup=g; trialQuery=""; renderRight() }) }
@@ -349,29 +351,30 @@ class MainActivity : Activity() {
         }.start()
     }
     private fun chooseCategoryMove(multiple:Boolean) {
-        if(busy || screen!=null) return
-        val from=when(category) {
-            turkey -> "saved_tr"
-            iptv -> if(isPermanentIptv()) "saved_iptv" else namedBucket()
-            else -> null
-        }
-        if(from==null) { toast("Önce kaydedilen IPTV veya isimli IPTV listesini seçin"); return }
-        val to=if(from=="saved_tr") "saved_iptv" else "saved_tr"
-        val label=if(to=="saved_tr") "Türkiye" else "Kaydedilen IPTV"
-        val a=active()
+        if(busy || screen!=null || category !in listOf(turkey,iptv)) return
+        val bucket=if(category==turkey) "saved_tr" else if(isPermanentIptv()) "saved_iptv" else namedBucket()
+        val fileId=if(bucket==null && source==Source.FILE) selectedFile else null
+        val connectionId=if(bucket==null && source!=Source.FILE) selectedConnection else null
+        val a=if(bucket!=null) dbList(bucket) else allIptv()
         if(a.isEmpty()) { toast("Kanal bulunamadı"); return }
-        fun confirm(indices:Set<Int>) {
-            AlertDialog.Builder(this).setTitle("Taşıma onayı")
-                .setMessage("${indices.size} kanal $label bölümüne taşınsın mı? Tekrar eden kayıtlar kaynakta kalır.")
-                .setPositiveButton("Taşı") { _,_ -> moveCategoryRows(from,to,a,indices) }
-                .setNegativeButton("İptal",null).show()
+        val selected=HashSet<Int>()
+        fun destination() {
+            val max=a.size-selected.size+1
+            val e=input("Yeni sıra (1-$max)")
+            e.inputType=android.text.InputType.TYPE_CLASS_NUMBER
+            val d=AlertDialog.Builder(this).setTitle("${selected.size} kanal için yeni sıra").setView(e).setPositiveButton("Taşı",null).setNegativeButton("İptal",null).create()
+            d.show()
+            d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val pos=e.text.toString().toIntOrNull()
+                if(pos==null || pos !in 1..max) { toast("1-$max arasında sıra girin") }
+                else { d.dismiss(); AlertDialog.Builder(this).setMessage("${selected.size} kanal $pos. sıraya taşınsın mı?").setPositiveButton("Evet") { _,_ -> moveCategoryOrder(bucket,fileId,connectionId,selected.toSet(),pos,a.size) }.setNegativeButton("Hayır",null).show() }
+            }
         }
         if(!multiple) {
             val d=AlertDialog.Builder(this).setTitle("Taşınacak kanal").setNegativeButton("İptal",null).create()
-            val lv=channelList(a) { i -> d.dismiss(); confirm(setOf(i)) }
+            val lv=channelList(a) { i -> selected.add(i); d.dismiss(); destination() }
             d.setView(lv); d.show(); lv.requestFocus(); return
         }
-        val selected=HashSet<Int>()
         val box=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
         val count=text("0 kanal seçildi • OK ile işaretleyin"); box.addView(count)
         val lv=ListView(this).apply {
@@ -381,47 +384,67 @@ class MainActivity : Activity() {
                 override fun getItemId(position:Int)=position.toLong()
                 override fun getView(position:Int,convertView:View?,parent:ViewGroup?):View {
                     val v=convertView as? TextView ?: this@MainActivity.text("")
-                    v.text="${if(position in selected) "☑" else "☐"} ${position+1}. ${a[position].name}"
-                    return v
+                    v.text="${if(position in selected) "☑" else "☐"} ${position+1}. ${a[position].name}"; return v
                 }
             }
-            setOnItemClickListener { _,_,i,_ ->
-                if(!selected.add(i)) selected.remove(i)
-                count.text="${selected.size} kanal seçildi • OK ile işaretleyin"
-                (adapter as BaseAdapter).notifyDataSetChanged()
-            }
+            setOnItemClickListener { _,_,i,_ -> if(!selected.add(i)) selected.remove(i); count.text="${selected.size} kanal seçildi"; (adapter as BaseAdapter).notifyDataSetChanged() }
         }
         box.addView(lv,LinearLayout.LayoutParams(-1,dp(280)))
-        val d=AlertDialog.Builder(this).setTitle("Çoklu kanal taşı").setView(box)
-            .setPositiveButton("Devam",null).setNegativeButton("İptal",null).create()
-        d.show(); d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            if(selected.isEmpty()) toast("Önce kanal seçin") else { d.dismiss(); confirm(selected.toSet()) }
-        }; lv.requestFocus()
+        val d=AlertDialog.Builder(this).setTitle("Çoklu kanal taşı").setView(box).setPositiveButton("Devam",null).setNegativeButton("İptal",null).create()
+        d.show(); d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { if(selected.isEmpty()) toast("Önce kanal seçin") else { d.dismiss(); destination() } }; lv.requestFocus()
     }
-    private fun moveCategoryRows(from:String,to:String,a:List<Channel>,indices:Set<Int>) {
-        if(busy || indices.isEmpty()) return
+    private val categoryOrder = "CASE WHEN (SELECT rank FROM category_order WHERE channel_id=ch.id) IS NULL THEN 1 ELSE 0 END, (SELECT rank FROM category_order WHERE channel_id=ch.id), id"
+    private fun moveCategoryOrder(bucket:String?,fileId:String?,connectionId:String?,selected:Set<Int>,position:Int,expected:Int) {
+        if(busy || selected.isEmpty() || selected.any { it !in 0 until expected } || position !in 1..(expected-selected.size+1)) return
         busy=true
-        val progress=AlertDialog.Builder(this).setMessage("Kanallar taşınıyor...").setCancelable(false).create(); progress.show()
+        val oldFiles=files.toList(); val oldConnections=connections.toList()
+        val progress=AlertDialog.Builder(this).setMessage("Sıralama kaydediliyor...").setCancelable(false).create(); progress.show()
         Thread {
-            val message=try {
-                val urls=indices.sorted().map { a[it].url }
-                val database=db
-                var moved=0; var skipped=0
-                database.beginTransaction()
-                try {
-                    database.compileStatement("UPDATE OR IGNORE ch SET bucket=? WHERE bucket=? AND url=?").use { stmt ->
-                        for(url in urls) {
-                            stmt.bindString(1,to); stmt.bindString(2,from); stmt.bindString(3,url)
-                            if(stmt.executeUpdateDelete()==1) moved++ else skipped++
-                        }
+            var nextFiles:List<FileList>?=null
+            var nextConnections:List<Connection>?=null
+            val ok=try {
+                if(bucket!=null) {
+                    val database=db; database.beginTransaction()
+                    try {
+                        val ids=database.rawQuery("SELECT id FROM ch WHERE bucket=? ORDER BY $categoryOrder",arrayOf(bucket)).use { c -> LongArray(c.count).also { arr -> var i=0; while(c.moveToNext()) arr[i++]=c.getLong(0) } }
+                        check(ids.size==expected)
+                        val moved=LongArray(selected.size); val rest=LongArray(expected-selected.size)
+                        var m=0; var r=0
+                        ids.forEachIndexed { i,id -> if(i in selected) moved[m++]=id else rest[r++]=id }
+                        val reordered=LongArray(expected); val offset=position-1
+                        rest.copyInto(reordered,0,0,offset); moved.copyInto(reordered,offset); rest.copyInto(reordered,offset+moved.size,offset)
+                        database.compileStatement("INSERT OR REPLACE INTO category_order(channel_id,rank) VALUES(?,?)").use { stmt -> reordered.forEachIndexed { i,id -> stmt.bindLong(1,id); stmt.bindLong(2,i.toLong()); stmt.executeInsert() } }
+                        database.setTransactionSuccessful()
+                    } finally { database.endTransaction() }
+                } else {
+                    fun reorder(items:List<Channel>):List<Channel> {
+                        check(items.size==expected)
+                        val moved=selected.sorted().map { items[it] }
+                        val rest=items.filterIndexed { i,_ -> i !in selected }.toMutableList()
+                        rest.addAll(position-1,moved); return rest
                     }
-                    database.setTransactionSuccessful()
-                } finally { database.endTransaction() }
-                "$moved kanal taşındı; $skipped kayıt kaynakta kaldı"
-            } catch(e:Exception) { "Taşıma başarısız; eski kayıtlar korundu" }
+                    if(fileId!=null) {
+                        check(oldFiles.any { it.id==fileId })
+                        val updated=oldFiles.map { if(it.id==fileId) it.copy(channels=reorder(it.channels)) else it }
+                        check(storeFiles(updated)); nextFiles=updated
+                    } else {
+                        check(connectionId!=null && oldConnections.any { it.id==connectionId })
+                        val updated=oldConnections.map { if(it.id==connectionId) it.copy(channels=reorder(it.channels)) else it }
+                        check(storeConnections(updated)); nextConnections=updated
+                    }
+                }; true
+            } catch(e:Exception) { false }
             runOnUiThread {
                 busy=false
-                if(!isDestroyed && !isFinishing) { progress.dismiss(); render(); toast(message) }
+                if(!isDestroyed && !isFinishing) {
+                    progress.dismiss()
+                    if(ok) {
+                        nextFiles?.let { files.clear(); files.addAll(it) }
+                        nextConnections?.let { connections.clear(); connections.addAll(it) }
+                        trialQuery=""; turkeyGroup=null; group="Tüm Kanallar"; render()
+                    }
+                    toast(if(ok) "Sıralama kaydedildi" else "Taşıma başarısız; eski sıra korundu")
+                }
             }
         }.start()
     }
@@ -1594,7 +1617,7 @@ class MainActivity : Activity() {
         if(countryFilter!=null) { where+=" AND country=?"; args.add(countryFilter) }
         if(groupFilter!=null) { where+=" AND ${savedGroupExpression(bucket)}=?"; args.add(groupFilter) }
         if(query.isNotBlank()) { where+=" AND instr(lower(name),lower(?))>0"; args.add(query) }
-        val order=if(bucket=="iptv" && db.rawQuery("SELECT 1 FROM iptv_order LIMIT 1",null).use { it.moveToFirst() }) trialOrder else if(includeCache) "CASE WHEN bucket='cache' THEN 1 ELSE 0 END,id" else "id"
+        val order=if(bucket=="iptv" && db.rawQuery("SELECT 1 FROM iptv_order LIMIT 1",null).use { it.moveToFirst() }) trialOrder else if((bucket=="saved_tr" || bucket=="saved_iptv" || bucket.startsWith("named_iptv_")) && db.rawQuery("SELECT 1 FROM category_order LIMIT 1",null).use { it.moveToFirst() }) categoryOrder else if(includeCache) "CASE WHEN bucket='cache' THEN 1 ELSE 0 END,id" else "id"
         val ids=db.rawQuery("SELECT id FROM ch WHERE $where ORDER BY $order",args.toTypedArray()).use { c -> LongArray(c.count).also { a -> var i=0; while(c.moveToNext()) a[i++]=c.getLong(0) } }
         return object:AbstractList<Channel>() {
             override val size:Int get()=ids.size
