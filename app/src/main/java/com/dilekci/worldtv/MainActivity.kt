@@ -1741,4 +1741,61 @@ class MainActivity : Activity() {
         codes.forEach { c -> listOf(c, countryName(c), Locale("",c).getDisplayCountry(Locale.ENGLISH), Locale("",c).getDisplayCountry(tr)).forEach { map[it.lowercase(Locale.ROOT)]=c } }
         map.putAll(mapOf("uk" to "GB", "usa" to "US", "turkey" to "TR", "czech republic" to "CZ")); map
     }
-    priv
+    private val countryAttr=Regex("""tvg-country="([^"]*)"""" ,RegexOption.IGNORE_CASE)
+    private val idAttr=Regex("""tvg-id="([^"]*)"""" ,RegexOption.IGNORE_CASE)
+    private fun detectCountry(line:String,grp:String,fallback:String):String {
+        fun lookup(v:String):String?=countryLookup[v.trim().lowercase(Locale.ROOT)]
+        val explicit=countryAttr.find(line)?.groupValues?.get(1).orEmpty()
+        val matches=explicit.split(';',',','|').mapNotNull { lookup(it) }.distinct()
+        if(matches.size==1) return matches[0]
+        if(matches.size>1) return "ZZ"
+        val id=idAttr.find(line)?.groupValues?.get(1).orEmpty()
+        if(id.contains('.')) lookup(id.substringAfterLast('.'))?.let { return it }
+        val groups=grp.split(';','|').mapNotNull { lookup(it) }.distinct()
+        return if(groups.size==1) groups[0] else if(groups.size>1) "ZZ" else fallback
+    }
+    private fun importDb(bucket:String,reader:java.io.BufferedReader,base:String?,manualCountry:String?=null):Int {
+        val root=base?.let { URL(it) }
+        val fallback=if(bucket=="world") manualCountry ?: (root?.takeIf { it.host.equals("iptv-org.github.io",true) }?.path?.let { Regex("/iptv/countries/([a-zA-Z]{2})\\.m3u8?$").find(it)?.groupValues?.get(1)?.uppercase(Locale.ROOT) }?.takeIf { it in codes } ?: "ZZ") else "IPTV"
+        var country=fallback
+        val gr=Regex("group-title=\"([^\"]*)\"",RegexOption.IGNORE_CASE)
+        var name=""; var grp="Genel"; var first=true; var total=0L; var added=0; var count=0; var logo=""
+        val logoAttr=Regex("""tvg-logo="([^"]*)"""" ,RegexOption.IGNORE_CASE)
+        val statement=db.compileStatement("INSERT OR IGNORE INTO ch(bucket,name,url,country,hls,grp) VALUES(?,?,?,?,?,?)")
+        fun insert(c:Channel):Boolean {
+            statement.clearBindings(); statement.bindString(1,bucket); statement.bindString(2,c.name); statement.bindString(3,c.url); statement.bindString(4,c.country); statement.bindLong(5,if(c.hls) 1L else 0L); statement.bindString(6,c.group)
+            return statement.executeInsert()!=-1L
+        }
+        try {
+        db.beginTransaction()
+        try {
+            count=db.rawQuery("SELECT count(*) FROM ch WHERE bucket=?",arrayOf(bucket)).use { it.moveToFirst(); it.getInt(0) }
+            while(true) {
+                val raw=reader.readLine() ?: break; total+=raw.length+1L
+                if(total>256L*1024*1024 || raw.length>65536) throw ListLimit()
+                val line=raw.trim().removePrefix("\uFEFF").trim(); if(line.isEmpty()) continue
+                if(first) { first=false; if(base!=null && !line.startsWith("#EXTM3U",true)) error("M3U header") }
+                if(line.startsWith("#EXT-X-TARGETDURATION") || line.startsWith("#EXT-X-STREAM-INF")) {
+                    if(base==null || added>0) error("HLS playlist")
+                    if(insert(Channel("HLS Yayını",base,country,true))) { added++; count++ }; if(count>150000) throw ListLimit(); break
+                }
+                if(line.startsWith("#EXTINF:")) { logo=if(bucket in listOf("saved_movies","saved_series","saved_docs")) logoAttr.find(line)?.groupValues?.get(1).orEmpty() else ""; name=line.substringAfterLast(',').trim(); grp=gr.find(line)?.groupValues?.get(1)?.ifBlank { "Genel" } ?: "Genel"; country=if(bucket=="world" && manualCountry==null) detectCountry(line,grp,fallback) else fallback }
+                else if(!line.startsWith("#")) {
+                    val u=try { if(root!=null) URL(root,line).toString() else line } catch(e:Exception) { line }
+                    if(u.startsWith("https://") || u.startsWith("http://")) {
+                        if(insert(Channel(name.ifBlank { "Kanal ${count+1}" },u,country,u.substringBefore('?').endsWith(".m3u8",true),grp))) { count++; added++; if(count>150000) throw ListLimit() }
+                        else if(bucket=="world" && country in codes) {
+                            val values=android.content.ContentValues().apply { put("country",country) }
+                            if(manualCountry!=null) db.update("ch",values,"bucket=? AND url=?",arrayOf(bucket,u))
+                            else db.update("ch",values,"bucket=? AND url=? AND country=?",arrayOf(bucket,u,"ZZ"))
+                        }
+                        if(bucket in listOf("saved_movies","saved_series","saved_docs") && logo.startsWith("https://")) { val table=when(bucket) { "saved_series"->"series_posters"; "saved_docs"->"docs_posters"; else->"movie_posters" }; db.execSQL("INSERT OR REPLACE INTO $table(url,image) VALUES(?,?)",arrayOf<Any>(u,logo)) }
+                    }; name=""; grp="Genel"; country=fallback; logo=""
+                }
+            }
+            db.setTransactionSuccessful(); return added
+        } finally { db.endTransaction() }
+        } finally { statement.close() }
+    }
+
+}
