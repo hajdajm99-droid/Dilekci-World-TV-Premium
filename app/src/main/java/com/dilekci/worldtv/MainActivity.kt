@@ -236,6 +236,9 @@ class MainActivity : Activity() {
             val total=if(category==trial) worldTrialCount() else channels.size; val collator=Collator.getInstance(tr)
             val countries=(if(category==trial) dbCountries() else channels.map { it.country }.distinct()).sortedWith { a,b -> collator.compare(countryName(a),countryName(b)) }
             binding.contentDescription.text=if(trialBusy && category==trial) "$total kanal • Liste güncelleniyor..." else "$total kanal • ${countries.size} ülke" + if(category==trial) " • Kaydetmek için OK uzun basın" else ""
+            if(category==world) {
+                left.addView(item("🔍 Kanal ara",16f) { searchTrial() })
+            }
             if(category==trial) {
                 left.addView(item("⚙️ Ayarlar",16f) { select(settings) })
                 left.addView(item("Tüm Kanallar",16f) { trialCountry="ALL"; trialQuery=""; renderRight() })
@@ -246,7 +249,7 @@ class MainActivity : Activity() {
                 countries.forEach { c -> left.addView(item("${flag(c)} ${countryName(c)}") { trialCountry=c; trialQuery=""; renderRight() }) }
             } else {
                 if(country !in countries) country=countries.firstOrNull() ?: "DE"
-                countries.forEach { c -> left.addView(item("${flag(c)} ${countryName(c)}") { country=c; renderRight() }) }
+                countries.forEach { c -> left.addView(item("${flag(c)} ${countryName(c)}") { country=c; trialQuery=""; renderRight() }) }
             }
         }
         renderRight()
@@ -613,7 +616,7 @@ class MainActivity : Activity() {
         iptvTrial -> dbList("iptv", query=trialQuery)
         trial -> dbList("world", query=trialQuery, countryFilter=if(trialQuery.isBlank() && trialCountry!="ALL") trialCountry else null, includeCache=true)
         iptv -> if(namedBucket()!=null || isPermanentIptv()) dbList(namedBucket() ?: "saved_iptv",query=trialQuery) else allIptv().let { a -> if(group=="Tüm Kanallar" && trialQuery.isBlank()) a else a.filter { c -> (group=="Tüm Kanallar" || c.group==group) && c.name.contains(trialQuery,true) } }
-        world -> channels.filter { it.country==country }
+        world -> channels.filter { if(trialQuery.isBlank()) it.country==country else it.name.contains(trialQuery,true) }
         else -> permanentBuckets[category]?.let { dbList(it,query=trialQuery) } ?: emptyList()
     }
     private fun channelList(a:List<Channel>, action:(Int)->Unit)=ListView(this).apply {
@@ -624,13 +627,13 @@ class MainActivity : Activity() {
             override fun getView(position:Int,convertView:View?,parent:ViewGroup?):View {
                 val v=convertView as? TextView ?: this@MainActivity.text("")
                 val c=a[position]
-                v.text="${position+1}. ${c.name}"; return v
+                v.text="${position+1}. ${c.name}" + if(category==world && trialQuery.isNotBlank()) " • ${flag(c.country)} ${countryName(c.country)}" else ""; return v
             }
         }
         setOnItemClickListener { _,_,i,_->action(i) }
     }
     private fun renderRight() {
-        val r=right ?: return; r.removeAllViews(); if(isVod()) { renderMovies(r); return }; r.addView(text(if(category==iptvTrial || (category==trial && trialQuery.isNotBlank())) "DENEME KANALLARI" else if(category==turkey) turkeyGroup ?: "TÜM TÜRKİYE KANALLARI" else if(category==news) newsGroup ?: "TÜM HABER KANALLARI" else if(category==sports) sportGroup ?: "TÜM SPOR KANALLARI" else if(category==iptv || category in permanentBuckets) "KANAL LİSTESİ" else if(category==trial) { if(trialCountry=="ALL") "Tüm Kanallar" else countryName(trialCountry) } else countryName(country)))
+        val r=right ?: return; r.removeAllViews(); if(isVod()) { renderMovies(r); return }; r.addView(text(if(category==iptvTrial || (category==trial && trialQuery.isNotBlank())) "DENEME KANALLARI" else if(category==turkey) turkeyGroup ?: "TÜM TÜRKİYE KANALLARI" else if(category==news) newsGroup ?: "TÜM HABER KANALLARI" else if(category==sports) sportGroup ?: "TÜM SPOR KANALLARI" else if(category==iptv || category in permanentBuckets) "KANAL LİSTESİ" else if(category==trial) { if(trialCountry=="ALL") "Tüm Kanallar" else countryName(trialCountry) } else if(category==world && trialQuery.isNotBlank()) "ARAMA SONUÇLARI" else countryName(country)))
         val a=active(); if(a.isEmpty()) r.addView(text("Henüz kanal bulunamadı."))
         else r.addView(channelList(a) { openVideo(it,a) },LinearLayout.LayoutParams(-1,0,1f))
     }
@@ -1038,14 +1041,71 @@ class MainActivity : Activity() {
             .setItems(options.toTypedArray()) { _,i -> manageSavedCategory(options[i]) }
             .setNegativeButton("İptal",null).show()
     }
+    private fun chooseMultiDelete(target:String) {
+        if(busy || trialBusy) return
+        val a=when(target) { world->channels.toList(); trial->dbList("world",includeCache=true); else->dbList(permanentBuckets.getValue(target)) }
+        if(a.isEmpty()) { toast("Kanal bulunamadı"); return }
+        val selected=linkedSetOf<Int>()
+        val box=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
+        val count=text("0 kanal seçildi • OK ile işaretleyin"); box.addView(count)
+        val lv=ListView(this).apply {
+            adapter=object:BaseAdapter() {
+                override fun getCount()=a.size
+                override fun getItem(position:Int)=a[position]
+                override fun getItemId(position:Int)=position.toLong()
+                override fun getView(position:Int,convertView:View?,parent:ViewGroup?):View {
+                    val v=convertView as? TextView ?: this@MainActivity.text("")
+                    val c=a[position]
+                    v.text="${if(position in selected) "☑" else "☐"} ${position+1}. ${c.name}" + if(target==world || target==trial) " • ${countryName(c.country)}" else ""
+                    return v
+                }
+            }
+            setOnItemClickListener { _,_,i,_ -> if(!selected.add(i)) selected.remove(i); count.text="${selected.size} kanal seçildi"; (adapter as BaseAdapter).notifyDataSetChanged() }
+        }
+        box.addView(lv,LinearLayout.LayoutParams(-1,dp(280)))
+        val d=AlertDialog.Builder(this).setTitle("$target • Çoklu kanal sil").setView(box).setPositiveButton("Seçilenleri sil",null).setNegativeButton("İptal",null).create()
+        d.show(); lv.requestFocus()
+        d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            if(selected.isEmpty()) { toast("Önce kanal seçin") }
+            else {
+                val urls=selected.mapTo(HashSet<String>()) { a[it].url }
+                d.dismiss()
+                AlertDialog.Builder(this).setTitle("Silme onayı").setMessage("$target: ${selected.size} seçili kanal silinsin mi? Diğer bölümler korunur.")
+                    .setPositiveButton("Sil") { _,_ -> deleteMultiCategory(target,urls) }.setNegativeButton("İptal",null).show()
+            }
+        }
+    }
+    private fun deleteMultiCategory(target:String,urls:Set<String>) {
+        if(busy || trialBusy || urls.isEmpty()) return
+        if(target==world) {
+            val ok=storeWorld(channels.filterNot { it.url in urls })
+            toast(if(ok) "Seçilen kanallar silindi" else "Kayıt başarısız"); render(); return
+        }
+        val bucket=if(target==trial) "world" else permanentBuckets.getValue(target)
+        busy=true
+        val progress=AlertDialog.Builder(this).setMessage("Seçilen kanallar siliniyor...").setCancelable(false).create(); progress.show()
+        Thread {
+            val message=try {
+                var n=0
+                db.beginTransaction()
+                try {
+                    for(url in urls) n+=if(target==trial) db.delete("ch","bucket IN ('world','cache') AND url=?",arrayOf(url)) else db.delete("ch","bucket=? AND url=?",arrayOf(bucket,url))
+                    if(target==trial) check(worldPrefs.edit().putStringSet("cache_urls",(worldPrefs.getStringSet("cache_urls",emptySet()) ?: emptySet())+urls).commit())
+                    db.setTransactionSuccessful()
+                } finally { db.endTransaction() }
+                "$n kayıt silindi"
+            } catch(e:Exception) { "Silme işlemi başarısız" }
+            runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { progress.dismiss(); refreshDb(); render(); toast(message) } }
+        }.start()
+    }
     private fun manageSavedCategory(target:String) {
         if(busy) return
         val bucket=permanentBuckets.getValue(target)
         val count=bucketCount(bucket)
         if(count==0) { toast("Bu kategoride kayıt yok"); return }
         AlertDialog.Builder(this).setTitle("$target • $count kanal")
-            .setItems(if(target==sports || target==news || target==turkey) arrayOf("Tek kanal sil", "Tüm kayıtları sil", "Kategori bazında sil") else arrayOf("Tek kanal sil", "Tüm kayıtları sil")) { _,i ->
-                when(i) { 0 -> chooseSavedChannel(target); 1 -> confirmSavedDelete(target,null); 2 -> chooseSavedGroupDelete(target) }
+            .setItems(if(target==sports || target==news || target==turkey) arrayOf("Tek kanal sil", "Tüm kayıtları sil", "Kategori bazında sil", "Çoklu kanal sil") else arrayOf("Tek kanal sil", "Tüm kayıtları sil", "Çoklu kanal sil")) { _,i ->
+                when(i) { 0 -> chooseSavedChannel(target); 1 -> confirmSavedDelete(target,null); 2 -> if(target==sports || target==news || target==turkey) chooseSavedGroupDelete(target) else chooseMultiDelete(target); 3 -> chooseMultiDelete(target) }
             }.setNegativeButton("İptal",null).show()
     }
     private fun savedGroupExpression(bucket:String):String = if(bucket!="saved_tr") "grp" else "CASE lower(trim(grp)) WHEN 'general' THEN 'Ulusal' WHEN 'ulusal' THEN 'Ulusal' WHEN 'national' THEN 'Ulusal' WHEN 'local' THEN 'Yerel' WHEN 'regional' THEN 'Yerel' WHEN 'yerel' THEN 'Yerel' WHEN 'news' THEN 'Haber' WHEN 'haber' THEN 'Haber' WHEN 'sports' THEN 'Spor' WHEN 'sport' THEN 'Spor' WHEN 'spor' THEN 'Spor' WHEN 'music' THEN 'Müzik' WHEN 'müzik' THEN 'Müzik' WHEN 'kids' THEN 'Çocuk' WHEN 'children' THEN 'Çocuk' WHEN 'çocuk' THEN 'Çocuk' ELSE grp END"
@@ -1172,13 +1232,14 @@ class MainActivity : Activity() {
         if(busy || (isTrial && trialBusy)) { toast("Liste işlemi devam ediyor"); return }
         val title=if(isTrial) trial else world
         AlertDialog.Builder(this).setTitle("$title: Kanal Yönetimi")
-            .setItems(arrayOf("Tek kanal sil","Ülke bazında sil","Tüm kanalları sil","Yayın adresini değiştir","Yeni kanal ekle","Kanal adını değiştir")) { _,i ->
+            .setItems(arrayOf("Tek kanal sil","Ülke bazında sil","Tüm kanalları sil","Yayın adresini değiştir","Yeni kanal ekle","Kanal adını değiştir","Çoklu kanal sil")) { _,i ->
                 when(i) {
                     0,3 -> pickManagedCountry(isTrial) { c -> pickManagedChannel(isTrial,c,i==3) }
                     1 -> pickManagedCountry(isTrial) { c -> confirmWorldDelete(isTrial,c,null) }
                     2 -> confirmWorldDelete(isTrial,null,null)
                     4 -> if(isTrial) m3uTrial(true) else select(trial)
                     5 -> pickManagedCountry(isTrial) { c -> pickManagedChannel(isTrial,c,false,true) }
+                    6 -> chooseMultiDelete(title)
                 }
             }.setNegativeButton("İptal",null).show()
     }
