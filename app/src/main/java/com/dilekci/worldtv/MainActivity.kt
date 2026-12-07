@@ -140,6 +140,8 @@ class MainActivity : Activity() {
         read("world_tv_saved","channels","").filter { it.country in codes && it.url.startsWith("https://") }.forEach { c -> if(channels.none { same(it,c) }) { channels.add(c); saved.add(c) } }
         initMoviePosters()
         db.execSQL("CREATE INDEX IF NOT EXISTS ch_bucket_id_v4 ON ch(bucket,id)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS ch_bucket_country_v5 ON ch(bucket,country)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS ch_bucket_group_v5 ON ch(bucket,grp)")
         db.execSQL("CREATE TABLE IF NOT EXISTS iptv_named(bucket TEXT PRIMARY KEY, title TEXT NOT NULL)")
         db.execSQL("CREATE TABLE IF NOT EXISTS category_order(channel_id INTEGER PRIMARY KEY, rank INTEGER NOT NULL)")
         db.execSQL("CREATE TRIGGER IF NOT EXISTS category_order_cleanup AFTER DELETE ON ch BEGIN DELETE FROM category_order WHERE channel_id=OLD.id; END")
@@ -173,12 +175,10 @@ class MainActivity : Activity() {
         row.addView(ScrollView(this).apply { addView(left) },LinearLayout.LayoutParams(0,-1,1f))
         row.addView(r,LinearLayout.LayoutParams(0,-1,1.5f)); right=r
         left.addView(item("📁 Yönetim",17f) { openManagementFolder() })
+        left.addView(item(if(isVod()) "🔍 ${vodName()} ara" else if(category==favorites) "🔍 Favori ara" else "🔍 Kanal ara",16f) { searchTrial() })
         if(category==iptvTrial) {
             binding.contentDescription.text="$importedIptvCount kanal • Kaydetmek için OK uzun basın"
-            left.addView(item("🔍 Kanal ara",16f) { searchTrial() })
-            left.addView(item("📥 Tüm deneme listesini kaydet",16f) { chooseDestination(null) })
-            left.addView(item("🗑️ Kaydedilen kanalları yönet",16f) { chooseDeleteCategory() })
-            left.addView(item("⚙️ Ayarlar",16f) { select(settings) })
+
         } else if(category==iptv) {
             val f=files.firstOrNull { it.id==selectedFile }
             binding.contentTitle.text=if(isPermanentIptv()) "Kaydedilen IPTV Kanalları" else if(source==Source.FILE) namedTitle() ?: f?.name ?: "IPTV" else connections.firstOrNull { it.id==selectedConnection }?.name ?: source.title
@@ -186,39 +186,33 @@ class MainActivity : Activity() {
             left.addView(text("KATEGORİLER"))
             val groups=if(isPermanentIptv() || namedBucket()!=null) listOf("Tüm Kanallar") else listOf("Tüm Kanallar")+all.asSequence().map { it.group }.distinct().filter { it!="Tüm Kanallar" }.sorted().toList()
             if(group !in groups) group="Tüm Kanallar"
-            left.addView(item("📋 Liste seç",16f) { namedIptvChoose(false) })
-            left.addView(item("🗑️ Liste sil",16f) { namedIptvChoose(true) })
-            left.addView(item("🔍 Kanal ara",16f) { searchTrial() })
-            left.addView(item("Kaydedilen IPTV Kanalları",16f) { source=Source.FILE; selectedFile=permanentIptvId; group="Tüm Kanallar"; render() })
+
+
             groups.forEach { g -> left.addView(item(g,16f) { group=g; renderRight() }) }
         } else if(category==favorites) {
             binding.contentDescription.text="${bucketCount("saved_favorites")} favori"
             left.addView(item("Tüm Favoriler",16f) { favoriteGroup=null; trialQuery=""; renderRight() })
-            left.addView(item("🔍 Favori ara",16f) { searchTrial() })
             left.addView(text("KAYNAK KATEGORİLERİ"))
             val groups=db.rawQuery("SELECT DISTINCT grp FROM ch WHERE bucket=?",arrayOf("saved_favorites")).use { c -> mutableListOf<String>().apply { while(c.moveToNext()) add(c.getString(0)) } }
             groups.sortedWith(Collator.getInstance(tr)).forEach { g -> left.addView(item(g,16f) { favoriteGroup=g; trialQuery=""; renderRight() }) }
         } else if(category==sports) {
             binding.contentDescription.text="${bucketCount("saved_sports")} spor kanalı"
             left.addView(item("Tüm Spor Kanalları",16f) { sportGroup=null; trialQuery=""; renderRight() })
-            left.addView(item("🔍 Kanal ara",16f) { searchTrial() })
-            left.addView(item("Yayın adresini değiştir",16f) { chooseSportEdit() })
+
             left.addView(text("SPOR KATEGORİLERİ"))
             val groups=db.rawQuery("SELECT DISTINCT grp FROM ch WHERE bucket=?",arrayOf("saved_sports")).use { c -> mutableListOf<String>().apply { while(c.moveToNext()) add(c.getString(0)) } }
             groups.sortedWith(Collator.getInstance(tr)).forEach { g -> left.addView(item(g,16f) { sportGroup=g; trialQuery=""; renderRight() }) }
         } else if(category==turkey) {
             binding.contentDescription.text="${bucketCount("saved_tr")} Türkiye kanalı"
             left.addView(item("Tüm Türkiye Kanalları",16f) { turkeyGroup=null; trialQuery=""; renderRight() })
-            left.addView(item("🔍 Kanal ara",16f) { searchTrial() })
-            left.addView(item("Yayın adresini değiştir",16f) { chooseTurkeyEdit() })
+
             left.addView(text("TÜRKİYE KATEGORİLERİ"))
             val groups=db.rawQuery("SELECT DISTINCT ${savedGroupExpression("saved_tr")} FROM ch WHERE bucket=?",arrayOf("saved_tr")).use { c -> mutableListOf<String>().apply { while(c.moveToNext()) add(c.getString(0)) } }
             (listOf("Ulusal", "Yerel", "Haber", "Spor", "Müzik", "Çocuk")+groups.sortedWith(Collator.getInstance(tr))).distinct().forEach { g -> left.addView(item(g,16f) { turkeyGroup=g; trialQuery=""; renderRight() }) }
         } else if(category==news) {
             binding.contentDescription.text="${bucketCount("saved_news")} haber kanalı"
             left.addView(item("Tüm Haber Kanalları",16f) { newsGroup=null; trialQuery=""; renderRight() })
-            left.addView(item("🔍 Kanal ara",16f) { searchTrial() })
-            left.addView(item("Yayın adresini değiştir",16f) { chooseNewsEdit() })
+
             left.addView(text("HABER KATEGORİLERİ"))
             val groups=db.rawQuery("SELECT DISTINCT grp FROM ch WHERE bucket=?",arrayOf("saved_news")).use { c -> mutableListOf<String>().apply { while(c.moveToNext()) add(c.getString(0)) } }
             groups.sortedWith(Collator.getInstance(tr)).forEach { g -> left.addView(item(g,16f) { newsGroup=g; trialQuery=""; renderRight() }) }
@@ -226,23 +220,17 @@ class MainActivity : Activity() {
             binding.contentDescription.text="${bucketCount(vodBucket())} ${vodName().lowercase(tr)}"
             left.addView(item(vodAll(),16f) { movieGroup=null; trialQuery=""; renderRight() })
             left.addView(item("${vodName()} türleri",16f) { chooseMovieGroup() })
-            left.addView(item("${vodName()} adresini değiştir",16f) { chooseMovieEdit() })
-            left.addView(item("🔍 ${vodName()} ara",16f) { searchTrial() })
+
         } else if(category in permanentBuckets) {
             binding.contentDescription.text="${bucketCount(permanentBuckets.getValue(category))} kanal"
             left.addView(item("Tüm Kanallar",16f) { trialQuery=""; renderRight() })
-            left.addView(item("🔍 Kanal ara",16f) { searchTrial() })
         } else {
             val total=if(category==trial) worldTrialCount() else channels.size; val collator=Collator.getInstance(tr)
-            val countries=(if(category==trial) dbCountries() else channels.map { it.country }.distinct()).sortedWith { a,b -> collator.compare(countryName(a),countryName(b)) }
+            val countries=(if(category==trial) dbCountries() else channels.map { it.country }.distinct()).map { it to countryName(it) }.sortedWith { a,b -> collator.compare(a.second,b.second) }.map { it.first }
             binding.contentDescription.text=if(trialBusy && category==trial) "$total kanal • Liste güncelleniyor..." else "$total kanal • ${countries.size} ülke" + if(category==trial) " • Kaydetmek için OK uzun basın" else ""
-            if(category==world) {
-                left.addView(item("🔍 Kanal ara",16f) { searchTrial() })
-            }
             if(category==trial) {
-                left.addView(item("⚙️ Ayarlar",16f) { select(settings) })
+
                 left.addView(item("Tüm Kanallar",16f) { trialCountry="ALL"; trialQuery=""; renderRight() })
-                left.addView(item("🔍 Kanal ara",16f) { searchTrial() })
             }
             if(category==trial) {
                 if(trialCountry !in countries) trialCountry="ALL"
@@ -257,8 +245,20 @@ class MainActivity : Activity() {
     private fun openManagementFolder() {
         if(busy || trialBusy) { toast("Liste işlemi devam ediyor"); return }
         val target=category
+        val extras=mutableListOf<Pair<String,()->Unit>>()
+        when(target) {
+            iptvTrial -> { extras.add("Tüm deneme listesini kaydet" to { chooseDestination(null) }); extras.add("Kaydedilen kanalları yönet" to { chooseDeleteCategory() }); extras.add("Ayarlar" to { select(settings) }) }
+            iptv -> { extras.add("Liste seç" to { namedIptvChoose(false) }); extras.add("Liste sil" to { namedIptvChoose(true) }); extras.add("Kaydedilen IPTV Kanalları" to { source=Source.FILE; selectedFile=permanentIptvId; group="Tüm Kanallar"; render() }) }
+            sports -> extras.add("Yayın adresini değiştir" to { chooseSportEdit() })
+            turkey -> extras.add("Yayın adresini değiştir" to { chooseTurkeyEdit() })
+            news -> extras.add("Yayın adresini değiştir" to { chooseNewsEdit() })
+            cinema,series,docs -> extras.add("${vodName()} adresini değiştir" to { chooseMovieEdit() })
+            trial -> extras.add("Ayarlar" to { select(settings) })
+        }
+        val options=listOf("M3U URL ile yükleme", "M3U dosyadan yükleme", "Kanal silme", "Kanal taşıma", "İsim değiştirme")+extras.map { it.first }
         AlertDialog.Builder(this).setTitle("$target • Yönetim")
-            .setItems(arrayOf("M3U URL ile yükleme", "M3U dosyadan yükleme", "Kanal silme", "Kanal taşıma", "İsim değiştirme")) { _,i ->
+            .setItems(options.toTypedArray()) { _,i ->
+                if(i>=5) { extras[i-5].second.invoke(); return@setItems }
                 when(i) {
                     0 -> when(target) {
                         world,trial -> m3uTrial(true)
