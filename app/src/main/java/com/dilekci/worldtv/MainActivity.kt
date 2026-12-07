@@ -280,6 +280,7 @@ class MainActivity : Activity() {
                 countries.forEach { c -> left.addView(item("${flag(c)} ${countryName(c)}") { country=c; renderRight() }) }
             }
         }
+        if(category!=world && category!=trial && category!=settings) left.addView(item("✏️ İsim değiştir",16f) { chooseRename() })
         renderRight()
     }
     private val trialOrder = "CASE WHEN (SELECT rank FROM iptv_order WHERE channel_id=ch.id) IS NULL THEN 1 ELSE 0 END, (SELECT rank FROM iptv_order WHERE channel_id=ch.id), id"
@@ -1097,13 +1098,13 @@ class MainActivity : Activity() {
             .setItems(options.map { "${flag(it)} ${countryName(it)}" + if(it==c.country) " (Önerilen)" else "" }.toTypedArray()) { _,i ->
                 val chosen=c.copy(country=options[i])
                 if(channels.any { same(it,chosen) }) toast("Kanal zaten kayıtlı")
-                else AlertDialog.Builder(this).setTitle("Dünya TV'ye ekle")
-                    .setMessage("${chosen.name} → ${countryName(chosen.country)}. Yayının çalıştığını ve kullanımına izin verildiğini doğruluyor musunuz?")
+                else askChannelName(chosen) { renamed -> AlertDialog.Builder(this).setTitle("Dünya TV'ye ekle")
+                    .setMessage("${renamed.name} → ${countryName(renamed.country)}. Yayının çalıştığını ve kullanımına izin verildiğini doğruluyor musunuz?")
                     .setPositiveButton("Kaydet") { _,_ ->
                         if(channels.any { same(it,chosen) }) toast("Kanal zaten kayıtlı")
-                        else if(storeWorld(channels+chosen)) { toast("Kanal kaydedildi") }
+                        else if(storeWorld(channels+renamed)) { toast("Kanal kaydedildi") }
                         else toast("Kayıt başarısız")
-                    }.setNegativeButton("İptal",null).show()
+                    }.setNegativeButton("İptal",null).show() }
             }.setNegativeButton("İptal",null).show()
     }
     private val worldPrefs get() = getSharedPreferences("world_management_v1",MODE_PRIVATE)
@@ -1122,12 +1123,13 @@ class MainActivity : Activity() {
         if(busy || (isTrial && trialBusy)) { toast("Liste işlemi devam ediyor"); return }
         val title=if(isTrial) trial else world
         AlertDialog.Builder(this).setTitle("$title: Kanal Yönetimi")
-            .setItems(arrayOf("Tek kanal sil","Ülke bazında sil","Tüm kanalları sil","Yayın adresini değiştir","Yeni kanal ekle")) { _,i ->
+            .setItems(arrayOf("Tek kanal sil","Ülke bazında sil","Tüm kanalları sil","Yayın adresini değiştir","Yeni kanal ekle","Kanal adını değiştir")) { _,i ->
                 when(i) {
                     0,3 -> pickManagedCountry(isTrial) { c -> pickManagedChannel(isTrial,c,i==3) }
                     1 -> pickManagedCountry(isTrial) { c -> confirmWorldDelete(isTrial,c,null) }
                     2 -> confirmWorldDelete(isTrial,null,null)
                     4 -> if(isTrial) m3uTrial(true) else select(trial)
+                    5 -> pickManagedCountry(isTrial) { c -> pickManagedChannel(isTrial,c,false,true) }
                 }
             }.setNegativeButton("İptal",null).show()
     }
@@ -1137,17 +1139,61 @@ class MainActivity : Activity() {
         if(options.isEmpty()) { toast("Kanal bulunamadı"); return }
         AlertDialog.Builder(this).setTitle("Ülke seçin").setItems(options.map { "${flag(it)} ${countryName(it)}" }.toTypedArray()) { _,i -> action(options[i]) }.setNegativeButton("İptal",null).show()
     }
-    private fun pickManagedChannel(isTrial:Boolean,countryCode:String,edit:Boolean) {
+    private fun pickManagedChannel(isTrial:Boolean,countryCode:String,edit:Boolean,rename:Boolean=false) {
         val a=if(isTrial) dbList("world",countryFilter=countryCode,includeCache=true) else channels.filter { it.country==countryCode }
         if(a.isEmpty()) { toast("Kanal bulunamadı"); return }
         val dialog=AlertDialog.Builder(this).setTitle("Kanal seçin").setNegativeButton("İptal",null).create()
-        val lv=channelList(a) { i -> val c=a[i]; dialog.dismiss(); if(edit) editWorldUrl(isTrial,c) else confirmWorldDelete(isTrial,null,c) }
+        val lv=channelList(a) { i -> val c=a[i]; dialog.dismiss(); if(rename) renameChannel(c,if(isTrial) trial else world) else if(edit) editWorldUrl(isTrial,c) else confirmWorldDelete(isTrial,null,c) }
         dialog.setView(lv); dialog.show(); lv.requestFocus()
     }
     private fun confirmWorldDelete(isTrial:Boolean,countryCode:String?,channel:Channel?) {
         val desc=channel?.name ?: countryCode?.let { countryName(it)+" kanalları" } ?: "Tüm kanallar"
         AlertDialog.Builder(this).setTitle("Silme onayı").setMessage("$desc silinsin mi? Yalnızca seçilen Dünya TV bölümü etkilenir.")
             .setPositiveButton("Sil") { _,_ -> changeWorld(isTrial,countryCode,channel,null) }.setNegativeButton("İptal",null).show()
+    }
+    private fun askChannelName(c:Channel, action:(Channel)->Unit) {
+        val e=input("Yeni isim"); e.setText(c.name)
+        AlertDialog.Builder(this).setTitle("İsim değiştir").setView(e)
+            .setPositiveButton("Devam") { _,_ ->
+                val name=e.text.toString().trim()
+                if(name.isBlank()) toast("İsim boş olamaz") else action(c.copy(name=name))
+            }.setNegativeButton("İptal",null).show()
+    }
+    private fun chooseRename() {
+        if(busy || trialBusy) return
+        val target=category
+        val a=active()
+        if(a.isEmpty()) { toast("Kayıt bulunamadı"); return }
+        val d=AlertDialog.Builder(this).setTitle("İsmi değiştirilecek kayıt").setNegativeButton("İptal",null).create()
+        d.setView(channelList(a) { i -> val c=a[i]; d.dismiss(); renameChannel(c,target) }); d.show()
+    }
+    private fun renameChannel(c:Channel,target:String) {
+        askChannelName(c) { updated ->
+            if(!busy && !trialBusy && updated.name!=c.name) {
+                val ok=try {
+                    when {
+                        target==world -> storeWorld(channels.map { if(it.url==c.url) it.copy(name=updated.name) else it })
+                        target==iptv && namedBucket()==null && !isPermanentIptv() -> {
+                            if(source==Source.FILE) {
+                                val next=files.map { f -> if(f.id==selectedFile) f.copy(channels=f.channels.map { if(it.url==c.url) it.copy(name=updated.name) else it }) else f }
+                                if(storeFiles(next)) { files.clear(); files.addAll(next); true } else false
+                            } else {
+                                val next=connections.map { f -> if(f.id==selectedConnection) f.copy(channels=f.channels.map { if(it.url==c.url) it.copy(name=updated.name) else it }) else f }
+                                if(storeConnections(next)) { connections.clear(); connections.addAll(next); true } else false
+                            }
+                        }
+                        else -> {
+                            val bucket=when(target) { trial->"world"; iptvTrial->"iptv"; iptv->namedBucket() ?: "saved_iptv"; else->permanentBuckets.getValue(target) }
+                            val v=android.content.ContentValues().apply { put("name",updated.name) }
+                            if(target==trial) db.update("ch",v,"bucket IN ('world','cache') AND url=?",arrayOf(c.url))>0
+                            else db.update("ch",v,"bucket=? AND url=?",arrayOf(bucket,c.url))>0
+                        }
+                    }
+                } catch(ex:Exception) { false }
+                toast(if(ok) "İsim güncellendi" else "İsim güncellenemedi")
+                if(ok) { trialQuery=""; refreshDb(); render() }
+            }
+        }
     }
     private fun editWorldUrl(isTrial:Boolean,c:Channel) {
         val e=input("Yeni yayın adresi"); e.setText(c.url)
