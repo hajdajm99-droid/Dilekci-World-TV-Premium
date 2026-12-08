@@ -155,6 +155,7 @@ class MainActivity : Activity() {
         migrateDb("iptv", "IPTV"); refreshDb()
         loadFiles()
         source=connections.firstOrNull()?.source ?: Source.FILE
+        restoreIptvSelection()
         binding.sectionContainer.removeAllViews(); binding.primaryAction.visibility=View.GONE; binding.secondaryAction.visibility=View.GONE
         categories.forEach { c -> binding.sectionContainer.addView(item(c,17f) { select(c) }) }
         select(world); binding.sectionContainer.getChildAt(1)?.requestFocus()
@@ -181,6 +182,7 @@ class MainActivity : Activity() {
             binding.contentDescription.text="$importedIptvCount kanal • Kaydetmek için OK uzun basın"
 
         } else if(category==iptv) {
+            rememberIptvSelection()
             val f=files.firstOrNull { it.id==selectedFile }
             binding.contentTitle.text=if(isPermanentIptv()) "Kaydedilen IPTV Kanalları" else if(source==Source.FILE) namedTitle() ?: f?.name ?: "IPTV" else connections.firstOrNull { it.id==selectedConnection }?.name ?: source.title
             val all=if(namedBucket()!=null || isPermanentIptv()) emptyList() else allIptv(); binding.contentDescription.text="${if(namedBucket()!=null || isPermanentIptv()) bucketCount(namedBucket() ?: "saved_iptv") else all.size} kanal"
@@ -831,6 +833,23 @@ class MainActivity : Activity() {
                 runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { progress.dismiss(); select(target); toast(message) } }
             }.start()
         }.setNegativeButton("İptal",null).show()
+    }
+    private fun rememberIptvSelection() {
+        val id=if(source==Source.FILE) selectedFile else selectedConnection
+        if(id==null) return
+        getSharedPreferences("iptv_selection_v1",MODE_PRIVATE).edit().putString("source",source.name).putString("id",id).apply()
+    }
+    private fun restoreIptvSelection() {
+        val prefs=getSharedPreferences("iptv_selection_v1",MODE_PRIVATE)
+        val kind=prefs.getString("source",null)
+        val id=prefs.getString("id",null)
+        if(kind==Source.FILE.name && id!=null && (id==permanentIptvId || files.any { it.id==id } || db.rawQuery("SELECT 1 FROM iptv_named WHERE bucket=?",arrayOf(id)).use { it.moveToFirst() })) {
+            source=Source.FILE; selectedFile=id; return
+        }
+        val connection=connections.firstOrNull { it.id==id && it.source.name==kind }
+        if(connection!=null) { source=connection.source; selectedConnection=connection.id; return }
+        val named=db.rawQuery("SELECT bucket FROM iptv_named ORDER BY title,bucket LIMIT 1",null).use { if(it.moveToFirst()) it.getString(0) else null }
+        if(named!=null || files.isNotEmpty()) { source=Source.FILE; selectedFile=named ?: files.first().id }
     }
     private fun namedBucket():String? = selectedFile?.takeIf { source==Source.FILE && it.startsWith("named_iptv_") }
     private fun namedTitle():String? = namedBucket()?.let { b -> db.rawQuery("SELECT title FROM iptv_named WHERE bucket=?",arrayOf(b)).use { if(it.moveToFirst()) it.getString(0) else null } }
@@ -1855,7 +1874,7 @@ class MainActivity : Activity() {
             val ok=event.keyCode==KeyEvent.KEYCODE_DPAD_CENTER || event.keyCode==KeyEvent.KEYCODE_ENTER
             if(ok && panel==null) { if(event.action==KeyEvent.ACTION_UP && !event.isCanceled) { if(event.eventTime-event.downTime>=700) { saveTrial() } else player?.let { togglePlayback(it) } }; return true }
             if(event.action==KeyEvent.ACTION_DOWN) when(event.keyCode) { KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT -> { side(); return true }; KeyEvent.KEYCODE_BACK -> { if(panel!=null) hideSide() else { closeVideo(); render(); binding.sectionContainer.getChildAt(categories.indexOf(category))?.requestFocus() }; return true } }
-        }; if(screen==null && category==iptv && source==Source.FILE && selectedFile!=null && event.keyCode==KeyEvent.KEYCODE_BACK && event.action==KeyEvent.ACTION_DOWN) { selectedFile=null; renderRight(); right?.getChildAt(1)?.requestFocus(); return true }; return super.dispatchKeyEvent(event)
+        }; return super.dispatchKeyEvent(event)
     }
     override fun onDestroy() { dismissStartup(); idleHandler.removeCallbacksAndMessages(null); dismissSaver(); posterPool.shutdownNow(); posterCache.evictAll(); closeVideo(); super.onDestroy() }
 
