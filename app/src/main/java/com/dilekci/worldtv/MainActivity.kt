@@ -1765,4 +1765,229 @@ class MainActivity : Activity() {
         if(!p.isCurrentMediaItemSeekable || p.duration<=0) return
         val pos=if(p.playbackState==Player.STATE_ENDED || p.duration-p.currentPosition<5000) 0L else p.currentPosition
         moviePrefs.edit().putLong(c.url,pos).apply()
- 
+    }
+    private val idleHandler=android.os.Handler(android.os.Looper.getMainLooper())
+    private var saver:View?=null
+    private var startup:View?=null
+    private val startupEnd=Runnable { dismissStartup() }
+    private fun showStartup() {
+        val v=View(this).apply { background=GlobeArt(true); isClickable=true; isFocusableInTouchMode=true; setOnClickListener { dismissStartup() } }
+        startup=v; addContentView(v,FrameLayout.LayoutParams(-1,-1)); v.requestFocus()
+        idleHandler.postDelayed(startupEnd,25000L)
+    }
+    private fun dismissStartup() {
+        idleHandler.removeCallbacks(startupEnd)
+        val v=startup ?: return
+        startup=null; v.background=null; (v.parent as? ViewGroup)?.removeView(v)
+        binding.sectionContainer.getChildAt(1)?.requestFocus(); scheduleSaver()
+    }
+    private var resumed=false
+    private var wakeKey=-1
+    private val idleTask=Runnable {
+        if(resumed && hasWindowFocus() && screen==null && !busy && !trialBusy && saver==null && startup==null) {
+            val v=View(this).apply { background=GlobeArt(true); isClickable=true; setOnClickListener { dismissSaver(); scheduleSaver() } }
+            saver=v; addContentView(v,FrameLayout.LayoutParams(-1,-1))
+        } else if(resumed) scheduleSaver()
+    }
+    private fun scheduleSaver() { idleHandler.removeCallbacks(idleTask); if(resumed) idleHandler.postDelayed(idleTask,300000L) }
+    private fun dismissSaver() { saver?.let { it.background=null; (it.parent as? ViewGroup)?.removeView(it) }; saver=null }
+    override fun onResume() { super.onResume(); resumed=true; scheduleSaver() }
+    override fun onWindowFocusChanged(hasFocus:Boolean) { super.onWindowFocusChanged(hasFocus); if(hasFocus) scheduleSaver() else { idleHandler.removeCallbacks(idleTask); dismissSaver() } }
+    override fun onUserInteraction() { super.onUserInteraction(); scheduleSaver() }
+    override fun onPause() { resumed=false; dismissStartup(); idleHandler.removeCallbacks(idleTask); dismissSaver(); wakeKey=-1; saveMoviePosition(); super.onPause() }
+    override fun onTrimMemory(level:Int) { super.onTrimMemory(level); if(level>=10) posterCache.evictAll() }
+    private inner class GlobeArt(private val animated:Boolean):android.graphics.drawable.Drawable() {
+        private val paint=android.graphics.Paint(3)
+        private val flags=listOf("TR","DE","FR","GB","US","CA","JP","BR","AU","IN","KR","IT","ES","ZA").map { flag(it) }
+        private val start=android.os.SystemClock.uptimeMillis()
+        private val frame=Runnable { invalidateSelf() }
+        override fun draw(c:android.graphics.Canvas) {
+            val w=bounds.width().toFloat(); val h=bounds.height().toFloat(); if(w<=0 || h<=0) return
+            c.save(); c.translate(bounds.left.toFloat(),bounds.top.toFloat())
+            c.drawColor(0xFF101827.toInt())
+            val x=if(animated) w*.5f else w*.73f; val y=h*.47f; val r=minOf(w,h)*.29f
+            val angle=if(animated) ((android.os.SystemClock.uptimeMillis()-start)%60000L)/60000.0*2*Math.PI else 0.6
+            paint.style=android.graphics.Paint.Style.FILL; paint.color=if(animated) 0xFF164568.toInt() else 0xFF15263A.toInt(); c.drawCircle(x,y,r,paint)
+            c.save(); val clip=android.graphics.Path().apply { addCircle(x,y,r,android.graphics.Path.Direction.CW) }; c.clipPath(clip)
+            paint.color=if(animated) 0xFF58A9C5.toInt() else 0xFF20394B.toInt(); paint.style=android.graphics.Paint.Style.STROKE; paint.strokeWidth=maxOf(1f,r*.009f)
+            for(j in -2..2) { val yy=y+j*r/3; c.drawOval(x-r,yy-r*.13f,x+r,yy+r*.13f,paint) }
+            for(j in 0..5) { val k=kotlin.math.abs(kotlin.math.cos(angle+j*Math.PI/6)).toFloat(); c.drawOval(x-r*k,y-r,x+r*k,y+r,paint) }
+            paint.style=android.graphics.Paint.Style.FILL; paint.textAlign=android.graphics.Paint.Align.CENTER; paint.textSize=r*.23f
+            paint.alpha=if(animated) 255 else 45
+            flags.forEachIndexed { i,f -> val lat=(i%3-1)*.55; val lon=angle+i*2.399963; if(kotlin.math.cos(lon)>0) { val xx=x+r*(kotlin.math.sin(lon)*kotlin.math.cos(lat)).toFloat(); val yy=y+r*kotlin.math.sin(lat).toFloat(); c.drawText(f,xx,yy+paint.textSize*.3f,paint) } }
+            c.restore(); paint.alpha=255
+            if(animated) { paint.color=0xFFEAC66D.toInt(); paint.textSize=minOf(w*.045f,h*.065f); paint.typeface=android.graphics.Typeface.DEFAULT_BOLD; c.drawText("DİLEKÇİ WORLD TV PREMIUM",w/2,h*.88f,paint); paint.typeface=android.graphics.Typeface.DEFAULT }
+            c.restore(); if(animated) scheduleSelf(frame,android.os.SystemClock.uptimeMillis()+100L)
+        }
+        override fun setAlpha(alpha:Int) { paint.alpha=alpha }
+        override fun setColorFilter(filter:android.graphics.ColorFilter?) { paint.colorFilter=filter }
+        override fun getOpacity():Int = android.graphics.PixelFormat.OPAQUE
+    }
+    override fun dispatchKeyEvent(event:KeyEvent):Boolean {
+        if(startup!=null) {
+            if(event.action==KeyEvent.ACTION_DOWN && event.keyCode in listOf(KeyEvent.KEYCODE_DPAD_CENTER,KeyEvent.KEYCODE_ENTER,KeyEvent.KEYCODE_BACK)) { wakeKey=event.keyCode; dismissStartup() }
+            return true
+        }
+        if(saver!=null) { wakeKey=if(event.action==KeyEvent.ACTION_DOWN) event.keyCode else -1; dismissSaver(); scheduleSaver(); return true }
+        if(event.keyCode==wakeKey) { if(event.action==KeyEvent.ACTION_UP) wakeKey=-1; return true }
+        scheduleSaver()
+        if(screen!=null && playbackVod()) {
+            val key=event.keyCode
+            if(key in listOf(KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT,KeyEvent.KEYCODE_DPAD_UP,KeyEvent.KEYCODE_DPAD_DOWN,KeyEvent.KEYCODE_DPAD_CENTER,KeyEvent.KEYCODE_ENTER)) {
+                if(event.action==KeyEvent.ACTION_UP && !event.isCanceled) player?.let { p ->
+                    when(key) {
+                        KeyEvent.KEYCODE_DPAD_CENTER,KeyEvent.KEYCODE_ENTER -> if(event.eventTime-event.downTime>=700) saveTrial() else togglePlayback(p)
+                        KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT -> if(p.isCurrentMediaItemSeekable) {
+                            val next=(p.currentPosition+if(key==KeyEvent.KEYCODE_DPAD_LEFT) -10000L else 10000L).coerceAtLeast(0L)
+                            p.seekTo(if(p.duration>0) next.coerceAtMost(p.duration) else next)
+                            val back=key==KeyEvent.KEYCODE_DPAD_LEFT
+                            showPlaybackOverlay(if(back) "⏪" else "⏩",if(back) "10 saniye geri" else "10 saniye ileri")
+                        } else showPlaybackOverlay("ℹ","Bu yayın sarılamıyor")
+                        KeyEvent.KEYCODE_DPAD_UP -> showPlaybackOverlay(if(p.playWhenReady) "▶" else "⏸",playing.getOrNull(current)?.name ?: vodName())
+                        KeyEvent.KEYCODE_DPAD_DOWN -> showPlaybackOverlay(if(p.playWhenReady) "▶" else "⏸","${when(playbackCategory()) { series->"Dizi"; docs->"Belgesel"; else->"Film" }} süresi")
+                    }
+                }
+                return true
+            }
+        }
+        if(screen!=null) {
+            val ok=event.keyCode==KeyEvent.KEYCODE_DPAD_CENTER || event.keyCode==KeyEvent.KEYCODE_ENTER
+            if(ok && panel==null) { if(event.action==KeyEvent.ACTION_UP && !event.isCanceled) { if(event.eventTime-event.downTime>=700) { saveTrial() } else player?.let { togglePlayback(it) } }; return true }
+            if(event.action==KeyEvent.ACTION_DOWN) when(event.keyCode) { KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT -> { side(); return true }; KeyEvent.KEYCODE_BACK -> { if(panel!=null) hideSide() else { closeVideo(); render(); binding.sectionContainer.getChildAt(categories.indexOf(category))?.requestFocus() }; return true } }
+        }; if(screen==null && category==iptv && source==Source.FILE && selectedFile!=null && event.keyCode==KeyEvent.KEYCODE_BACK && event.action==KeyEvent.ACTION_DOWN) { selectedFile=null; renderRight(); right?.getChildAt(1)?.requestFocus(); return true }; return super.dispatchKeyEvent(event)
+    }
+    override fun onDestroy() { dismissStartup(); idleHandler.removeCallbacksAndMessages(null); dismissSaver(); posterPool.shutdownNow(); posterCache.evictAll(); closeVideo(); super.onDestroy() }
+
+    private val dbHelper by lazy {
+        object: android.database.sqlite.SQLiteOpenHelper(this, "dilekci_trial_v2.db", null, 1) {
+            override fun onCreate(db:android.database.sqlite.SQLiteDatabase) {
+                db.execSQL("CREATE TABLE ch(id INTEGER PRIMARY KEY AUTOINCREMENT, bucket TEXT NOT NULL, name TEXT NOT NULL, url TEXT NOT NULL, country TEXT NOT NULL, hls INTEGER NOT NULL, grp TEXT NOT NULL, UNIQUE(bucket,url))")
+                db.execSQL("CREATE INDEX ch_bucket_country ON ch(bucket,country,id)")
+                db.execSQL("CREATE TABLE migrated(bucket TEXT PRIMARY KEY)")
+            }
+            override fun onUpgrade(db:android.database.sqlite.SQLiteDatabase,oldVersion:Int,newVersion:Int) { error("Unsupported database version") }
+        }
+    }
+    private val db get() = dbHelper.writableDatabase
+    private fun initMoviePosters() { db.execSQL("CREATE TABLE IF NOT EXISTS movie_posters(url TEXT PRIMARY KEY,image TEXT NOT NULL)"); db.execSQL("CREATE TABLE IF NOT EXISTS series_posters(url TEXT PRIMARY KEY,image TEXT NOT NULL)"); db.execSQL("CREATE TABLE IF NOT EXISTS docs_posters(url TEXT PRIMARY KEY,image TEXT NOT NULL)") }
+    private fun insertDb(bucket:String,c:Channel):Boolean {
+        val v=android.content.ContentValues().apply { put("bucket",bucket); put("name",c.name); put("url",c.url); put("country",c.country); put("hls",if(c.hls) 1 else 0); put("grp",c.group) }
+        return db.insertWithOnConflict("ch",null,v,android.database.sqlite.SQLiteDatabase.CONFLICT_IGNORE)!=-1L
+    }
+    private fun migrateDb(bucket:String,defaultCountry:String) {
+        try {
+            if(db.rawQuery("SELECT 1 FROM migrated WHERE bucket=?",arrayOf(bucket)).use { it.moveToFirst() }) return
+            val raw=getSharedPreferences("trial_imports",MODE_PRIVATE).getString(bucket,"[]") ?: "[]"
+            db.beginTransaction()
+            try {
+                android.util.JsonReader(java.io.StringReader(raw)).use { r ->
+                    r.beginArray(); while(r.hasNext()) {
+                        var name=""; var url=""; var country=defaultCountry; var hls=false; var grp="Genel"
+                        r.beginObject(); while(r.hasNext()) when(r.nextName()) {
+                            "name" -> name=r.nextString(); "url" -> url=r.nextString(); "country" -> country=r.nextString(); "hls" -> hls=r.nextBoolean(); "group" -> grp=r.nextString(); else -> r.skipValue()
+                        }; r.endObject(); if(url.isNotBlank()) insertDb(bucket,Channel(name,url,country,hls,grp))
+                    }; r.endArray()
+                }
+                db.execSQL("INSERT INTO migrated(bucket) VALUES(?)",arrayOf<Any>(bucket)); db.setTransactionSuccessful()
+            } finally { db.endTransaction() }
+        } catch(e:Exception) { toast("Eski deneme kayıtları aktarılamadı; orijinal kayıtlar korundu") }
+    }
+    private fun syncCache() {
+        db.beginTransaction(); try { db.delete("ch","bucket=?",arrayOf("cache")); trials.filter { !cacheBlocked(it) }.forEach { insertDb("cache",it) }; db.setTransactionSuccessful() } finally { db.endTransaction() }
+    }
+    private fun clearDb(bucket:String):Boolean = try { db.delete("ch","bucket=?",arrayOf(bucket)); true } catch(e:Exception) { toast("Liste silinemedi"); false }
+    private fun refreshDb() { importedIptvCount=bucketCount("iptv") }
+    private fun dbCountries():List<String> = db.rawQuery("SELECT DISTINCT country FROM ch WHERE bucket IN ('world','cache')",null).use { c -> val out=mutableListOf<String>(); while(c.moveToNext()) out.add(c.getString(0)); out }
+    private fun dbList(bucket:String,query:String="",countryFilter:String?=null,includeCache:Boolean=false,groupFilter:String?=null):List<Channel> {
+        val args=mutableListOf(bucket)
+        var where=if(includeCache) "(bucket=? OR (bucket='cache' AND NOT EXISTS (SELECT 1 FROM ch AS w WHERE w.bucket='world' AND w.url=ch.url)))" else "bucket=?"
+        if(countryFilter!=null) { where+=" AND country=?"; args.add(countryFilter) }
+        if(groupFilter!=null) { where+=" AND ${savedGroupExpression(bucket)}=?"; args.add(groupFilter) }
+        if(query.isNotBlank()) { where+=" AND instr(lower(name),lower(?))>0"; args.add(query) }
+        val order=if(bucket=="iptv" && db.rawQuery("SELECT 1 FROM iptv_order LIMIT 1",null).use { it.moveToFirst() }) trialOrder else if((bucket.startsWith("saved_") || bucket.startsWith("named_iptv_")) && db.rawQuery("SELECT 1 FROM category_order LIMIT 1",null).use { it.moveToFirst() }) categoryOrder else if(includeCache) categoryOrder else "id"
+        val ids=db.rawQuery("SELECT id FROM ch WHERE $where ORDER BY $order",args.toTypedArray()).use { c -> LongArray(c.count).also { a -> var i=0; while(c.moveToNext()) a[i++]=c.getLong(0) } }
+        return object:AbstractList<Channel>() {
+            override val size:Int get()=ids.size
+            private val cache=android.util.LruCache<Long,Channel>(200)
+            override fun get(index:Int):Channel {
+                val id=ids[index]; cache.get(id)?.let { return it }
+                val start=(index/32)*32
+                val end=minOf(start+32,ids.size)
+                val batch=Array(end-start) { ids[start+it].toString() }
+                val placeholders=batch.joinToString(",") { "?" }
+                var requested:Channel?=null
+                db.rawQuery("SELECT id,name,url,country,hls,grp FROM ch WHERE id IN ($placeholders)",batch).use { c ->
+                    while(c.moveToNext()) {
+                        val rowId=c.getLong(0)
+                        val channel=Channel(c.getString(1),c.getString(2),c.getString(3),c.getInt(4)!=0,c.getString(5))
+                        cache.put(rowId,channel)
+                        if(rowId==id) requested=channel
+                    }
+                }
+                return requested ?: throw IndexOutOfBoundsException("Channel removed")
+            }
+        }
+    }
+    private val countryLookup by lazy {
+        val map=mutableMapOf<String,String>()
+        codes.forEach { c -> listOf(c, countryName(c), Locale("",c).getDisplayCountry(Locale.ENGLISH), Locale("",c).getDisplayCountry(tr)).forEach { map[it.lowercase(Locale.ROOT)]=c } }
+        map.putAll(mapOf("uk" to "GB", "usa" to "US", "turkey" to "TR", "czech republic" to "CZ")); map
+    }
+    private val countryAttr=Regex("""tvg-country="([^"]*)"""" ,RegexOption.IGNORE_CASE)
+    private val idAttr=Regex("""tvg-id="([^"]*)"""" ,RegexOption.IGNORE_CASE)
+    private fun detectCountry(line:String,grp:String,fallback:String):String {
+        fun lookup(v:String):String?=countryLookup[v.trim().lowercase(Locale.ROOT)]
+        val explicit=countryAttr.find(line)?.groupValues?.get(1).orEmpty()
+        val matches=explicit.split(';',',','|').mapNotNull { lookup(it) }.distinct()
+        if(matches.size==1) return matches[0]
+        if(matches.size>1) return "ZZ"
+        val id=idAttr.find(line)?.groupValues?.get(1).orEmpty()
+        if(id.contains('.')) lookup(id.substringAfterLast('.'))?.let { return it }
+        val groups=grp.split(';','|').mapNotNull { lookup(it) }.distinct()
+        return if(groups.size==1) groups[0] else if(groups.size>1) "ZZ" else fallback
+    }
+    private fun importDb(bucket:String,reader:java.io.BufferedReader,base:String?,manualCountry:String?=null):Int {
+        val root=base?.let { URL(it) }
+        val fallback=if(bucket=="world") manualCountry ?: (root?.takeIf { it.host.equals("iptv-org.github.io",true) }?.path?.let { Regex("/iptv/countries/([a-zA-Z]{2})\\.m3u8?$").find(it)?.groupValues?.get(1)?.uppercase(Locale.ROOT) }?.takeIf { it in codes } ?: "ZZ") else "IPTV"
+        var country=fallback
+        val gr=Regex("group-title=\"([^\"]*)\"",RegexOption.IGNORE_CASE)
+        var name=""; var grp="Genel"; var first=true; var total=0L; var added=0; var count=0; var logo=""
+        val logoAttr=Regex("""tvg-logo="([^"]*)"""" ,RegexOption.IGNORE_CASE)
+        val statement=db.compileStatement("INSERT OR IGNORE INTO ch(bucket,name,url,country,hls,grp) VALUES(?,?,?,?,?,?)")
+        fun insert(c:Channel):Boolean {
+            statement.clearBindings(); statement.bindString(1,bucket); statement.bindString(2,c.name); statement.bindString(3,c.url); statement.bindString(4,c.country); statement.bindLong(5,if(c.hls) 1L else 0L); statement.bindString(6,c.group)
+            return statement.executeInsert()!=-1L
+        }
+        try {
+        db.beginTransaction()
+        try {
+            count=db.rawQuery("SELECT count(*) FROM ch WHERE bucket=?",arrayOf(bucket)).use { it.moveToFirst(); it.getInt(0) }
+            while(true) {
+                val raw=reader.readLine() ?: break; total+=raw.length+1L
+                if(total>256L*1024*1024 || raw.length>65536) throw ListLimit()
+                val line=raw.trim().removePrefix("\uFEFF").trim(); if(line.isEmpty()) continue
+                if(first) { first=false; if(base!=null && !line.startsWith("#EXTM3U",true)) error("M3U header") }
+                if(line.startsWith("#EXT-X-TARGETDURATION") || line.startsWith("#EXT-X-STREAM-INF")) {
+                    if(base==null || added>0) error("HLS playlist")
+                    if(insert(Channel("HLS Yayını",base,country,true))) { added++; count++ }; if(count>150000) throw ListLimit(); break
+                }
+                if(line.startsWith("#EXTINF:")) { logo=if(bucket in listOf("saved_movies","saved_series","saved_docs")) logoAttr.find(line)?.groupValues?.get(1).orEmpty() else ""; name=line.substringAfterLast(',').trim(); grp=gr.find(line)?.groupValues?.get(1)?.ifBlank { "Genel" } ?: "Genel"; country=if(bucket=="world" && manualCountry==null) detectCountry(line,grp,fallback) else fallback }
+                else if(!line.startsWith("#")) {
+                    val u=try { if(root!=null) URL(root,line).toString() else line } catch(e:Exception) { line }
+                    if(u.startsWith("https://") || u.startsWith("http://")) {
+                        if(insert(Channel(name.ifBlank { "Kanal ${count+1}" },u,country,u.substringBefore('?').endsWith(".m3u8",true),grp))) { count++; added++; if(count>150000) throw ListLimit() }
+                        else if(bucket=="world" && country in codes) {
+                            val values=android.content.ContentValues().apply { put("country",country) }
+                            if(manualCountry!=null) db.update("ch",values,"bucket=? AND url=?",arrayOf(bucket,u))
+                            else db.update("ch",values,"bucket=? AND url=? AND country=?",arrayOf(bucket,u,"ZZ"))
+                        }
+                        if(bucket in listOf("saved_movies","saved_series","saved_docs") && logo.startsWith("https://")) { val table=when(bucket) { "saved_series"->"series_posters"; "saved_docs"->"docs_posters"; else->"movie_posters" }; db.execSQL("INSERT OR REPLACE INTO $table(url,image) VALUES(?,?)",arrayOf<Any>(u,logo)) }
+                    }; name=""; grp="Genel"; country=fallback; logo=""
+                }
+            }
+            db.setTransactionSuccessful(); return added
+        } finally { db.endTransaction() }
+        } finally { statement.close() }
+    }
+
+}
