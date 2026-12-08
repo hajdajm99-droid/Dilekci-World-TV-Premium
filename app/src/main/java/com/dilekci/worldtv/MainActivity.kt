@@ -253,7 +253,7 @@ class MainActivity : Activity() {
             turkey -> extras.add("Yayın adresini değiştir" to { chooseTurkeyEdit() })
             news -> extras.add("Yayın adresini değiştir" to { chooseNewsEdit() })
             cinema,series,docs -> extras.add("${vodName()} adresini değiştir" to { chooseMovieEdit() })
-            trial -> extras.add("Ayarlar" to { select(settings) })
+            trial -> { extras.add("Kanal gönder" to { chooseWorldSend() }); extras.add("Tüm deneme listesini kaydet" to { chooseWorldDestination(null) }); extras.add("Ayarlar" to { select(settings) }) }
         }
         val options=listOf("M3U URL ile yükleme", "M3U dosyadan yükleme", "Kanal silme", "Kanal taşıma", "İsim değiştirme")+extras.map { it.first }
         AlertDialog.Builder(this).setTitle("$target • Yönetim")
@@ -282,7 +282,7 @@ class MainActivity : Activity() {
                     }
                     2 -> when(target) {
                         world,trial -> manageWorld(target==trial)
-                        iptv,iptvTrial -> AlertDialog.Builder(this).setTitle("Kanal silme").setItems(if(target==iptvTrial) arrayOf("Tek kanal sil","Çoklu kanal sil","Tüm kanalları sil") else arrayOf("Tek kanal sil","Çoklu kanal sil")) { _,j -> if(j==2) clearTrial(false) else chooseIptvDelete(j==1) }.show()
+                        iptv,iptvTrial -> AlertDialog.Builder(this).setTitle("Kanal silme").setItems(arrayOf("Tek kanal sil","Çoklu kanal sil","Tüm kanalları sil")) { _,j -> if(j==2) { if(target==iptvTrial) clearTrial(false) else clearSelectedIptv() } else chooseIptvDelete(j==1) }.show()
                         else -> manageSavedCategory(target)
                     }
                     3 -> AlertDialog.Builder(this).setTitle("Kanal taşıma").setItems(arrayOf("Tek kanal taşı","Çoklu kanal taşı")) { _,j ->
@@ -1019,12 +1019,7 @@ class MainActivity : Activity() {
         if(category!=trial && category!=iptvTrial) { offerFavorite(); return }
         val c=playing.getOrNull(current) ?: return
         if(!confirmed) { toast("Önce yayının açılmasını bekleyin"); return }
-        val isWorld=category==trial
-        if(isWorld) {
-            AlertDialog.Builder(this).setTitle("Nereye kaydedilsin?").setItems(arrayOf(world,favorites)) { _,i ->
-                if(i==0) { if(c.url.startsWith("https://")) chooseWorldCountry(c) else toast("Dünya TV için HTTPS gerekli") } else offerFavorite()
-            }.setNegativeButton("İptal",null).show(); return
-        }
+        if(category==trial) { chooseWorldDestination(listOf(c)); return }
         chooseDestination(c)
     }
     private fun offerFavorite() {
@@ -1161,6 +1156,97 @@ class MainActivity : Activity() {
                 if(!isDestroyed && !isFinishing) { progress.dismiss(); toast(message); if(category==sports) sportGroup=null; if(category==news) newsGroup=null; if(category==favorites) favoriteGroup=null; if(category==turkey) turkeyGroup=null; if(screen==null) render() }
             }
         }.start()
+    }
+    private fun chooseWorldSend() {
+        if(busy || trialBusy) return
+        val a=dbList("world",includeCache=true)
+        if(a.isEmpty()) { toast("Kanal bulunamadı"); return }
+        val selected=linkedSetOf<Int>()
+        val box=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
+        val count=text("0 kanal seçildi • OK ile işaretleyin"); box.addView(count)
+        val lv=ListView(this).apply {
+            adapter=object:BaseAdapter() {
+                override fun getCount()=a.size
+                override fun getItem(position:Int)=a[position]
+                override fun getItemId(position:Int)=position.toLong()
+                override fun getView(position:Int,convertView:View?,parent:ViewGroup?):View {
+                    val v=convertView as? TextView ?: this@MainActivity.text("")
+                    val c=a[position]; v.text="${if(position in selected) "☑" else "☐"} ${c.name} • ${countryName(c.country)}"; return v
+                }
+            }
+            setOnItemClickListener { _,_,i,_ -> if(!selected.add(i)) selected.remove(i); count.text="${selected.size} kanal seçildi"; (adapter as BaseAdapter).notifyDataSetChanged() }
+        }
+        box.addView(lv,LinearLayout.LayoutParams(-1,dp(280)))
+        val d=AlertDialog.Builder(this).setTitle("Kanal gönder").setView(box).setPositiveButton("Devam",null).setNegativeButton("İptal",null).create()
+        d.show(); d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { if(selected.isEmpty()) toast("Önce kanal seçin") else { d.dismiss(); chooseWorldDestination(selected.sorted().map { a[it] }) } }; lv.requestFocus()
+    }
+    private fun chooseWorldDestination(items:List<Channel>?) {
+        if(busy || trialBusy) return
+        val total=items?.size ?: worldTrialCount()
+        if(total==0) { toast("Deneme listesi boş"); return }
+        val options=listOf(world)+permanentBuckets.keys.toList()
+        AlertDialog.Builder(this).setTitle("Nereye kaydedilsin?").setItems(options.toTypedArray()) { _,i ->
+            val target=options[i]
+            if(target==world && items?.size==1) { val c=items.first(); if(c.url.startsWith("https://")) chooseWorldCountry(c) else toast("Dünya TV için HTTPS gerekli"); return@setItems }
+            AlertDialog.Builder(this).setTitle(target).setMessage("$total kanal kaydedilsin mi? Orijinal kayıtlar korunur. Yalnızca izinli yayınları kaydedin. Dünya TV için geçerli ülke ve HTTPS gerekir.")
+                .setPositiveButton("Kaydet") { _,_ -> saveWorldDestination(target,items) }.setNegativeButton("İptal",null).show()
+        }.setNegativeButton("İptal",null).show()
+    }
+    private fun saveWorldDestination(target:String,items:List<Channel>?) {
+        if(busy || trialBusy) return
+        busy=true
+        val old=channels.toList()
+        val progress=AlertDialog.Builder(this).setMessage("Kanallar kaydediliyor...").setCancelable(false).create(); progress.show()
+        Thread {
+            var next:List<Channel>?=null
+            val message=try {
+                if(target==world) {
+                    val result=old.toMutableList(); val urls=old.mapTo(HashSet<String>()) { it.url }; val names=old.mapTo(HashSet<Pair<String,String>>()) { it.country to it.name.lowercase(Locale.ROOT) }
+                    for(c in items ?: dbList("world",includeCache=true)) {
+                        val key=c.country to c.name.lowercase(Locale.ROOT)
+                        if(c.country in codes && c.url.startsWith("https://") && c.url !in urls && key !in names) { result.add(c); urls.add(c.url); names.add(key) }
+                    }
+                    if(result.size>150000) throw ListLimit()
+                    check(write("world_management_v1","channels",result)); next=result
+                    "${result.size-old.size} yeni kanal kaydedildi"
+                } else {
+                    val bucket=permanentBuckets.getValue(target); val database=db
+                    database.beginTransaction()
+                    try {
+                        val before=bucketCount(bucket)
+                        if(items==null) {
+                            val grp=if(target==favorites) "?" else "grp"
+                            val args=if(target==favorites) arrayOf<Any>(bucket,trial) else arrayOf<Any>(bucket)
+                            database.execSQL("INSERT OR IGNORE INTO ch(bucket,name,url,country,hls,grp) SELECT ?,name,url,country,hls,$grp FROM ch WHERE bucket='world' OR (bucket='cache' AND NOT EXISTS (SELECT 1 FROM ch AS w WHERE w.bucket='world' AND w.url=ch.url))",args)
+                        } else items.forEach { insertDb(bucket,if(target==favorites) it.copy(group=trial) else it) }
+                        val after=bucketCount(bucket); if(after>150000) throw ListLimit(); database.setTransactionSuccessful(); "${after-before} yeni kanal kaydedildi"
+                    } finally { database.endTransaction() }
+                }
+            } catch(e:Exception) { connectionError(e) }
+            runOnUiThread { busy=false; next?.let { channels.clear(); channels.addAll(it); saved.clear(); saved.addAll(it) }; if(!isDestroyed && !isFinishing) { progress.dismiss(); toast(message); if(screen==null) render() } }
+        }.start()
+    }
+    private fun clearSelectedIptv() {
+        if(busy || category!=iptv) return
+        val bucket=if(isPermanentIptv()) "saved_iptv" else namedBucket()
+        val fileId=if(bucket==null && source==Source.FILE) selectedFile else null
+        val connectionId=if(bucket==null && source!=Source.FILE) selectedConnection else null
+        if(bucket==null && fileId==null && connectionId==null) { toast("Önce liste seçin"); return }
+        val label=binding.contentTitle.text.toString()
+        AlertDialog.Builder(this).setTitle("Tüm kanalları sil").setMessage("$label listesindeki TÜM kanallar silinsin mi? Arama ve kategori filtresi uygulanmaz. Diğer listeler korunur.").setPositiveButton("Evet") { _,_ ->
+            if(busy) return@setPositiveButton
+            busy=true; val oldFiles=files.toList(); val oldConnections=connections.toList()
+            val progress=AlertDialog.Builder(this).setMessage("Liste temizleniyor...").setCancelable(false).create(); progress.show()
+            Thread {
+                var nf:List<FileList>?=null; var nc:List<Connection>?=null
+                val ok=try {
+                    if(bucket!=null) db.delete("ch","bucket=?",arrayOf(bucket))
+                    else if(fileId!=null) { check(oldFiles.any { it.id==fileId }); val updated=oldFiles.map { if(it.id==fileId) it.copy(channels=emptyList()) else it }; check(storeFiles(updated)); nf=updated }
+                    else { check(oldConnections.any { it.id==connectionId }); val updated=oldConnections.map { if(it.id==connectionId) it.copy(channels=emptyList()) else it }; check(storeConnections(updated)); nc=updated }; true
+                } catch(e:Exception) { false }
+                runOnUiThread { busy=false; nf?.let { files.clear(); files.addAll(it) }; nc?.let { connections.clear(); connections.addAll(it) }; if(!isDestroyed && !isFinishing) { progress.dismiss(); trialQuery=""; group="Tüm Kanallar"; render(); toast(if(ok) "Liste temizlendi" else "Silme başarısız") } }
+            }.start()
+        }.setNegativeButton("Hayır",null).show()
     }
     private fun chooseDestination(channel:Channel?) {
         if(busy) { toast("İşlem devam ediyor"); return }
