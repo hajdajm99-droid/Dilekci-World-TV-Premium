@@ -165,6 +165,7 @@ class MainActivity : Activity() {
     private fun item(s:String,size:Float=19f,action:()->Unit)=text(s).apply { textSize=size; isFocusable=true; isClickable=true; setBackgroundResource(R.drawable.nav_item_background); setOnClickListener { action() } }
     private fun select(c:String) { closeVideo(); if(c==iptv && source==Source.FILE && selectedFile==null && bucketCount("saved_iptv")>0) { selectedFile=permanentIptvId; group="Tüm Kanallar" }; category=c; trialQuery=""; movieGroup=null; sportGroup=null; newsGroup=null; favoriteGroup=null; turkeyGroup=null; if(c==trial) trialCountry="ALL"; render(); if(c==trial && !trialRefreshed) loadTrials() }
     private fun render() {
+        posterPool.queue.clear()
         content?.let { (it.parent as? LinearLayout)?.removeView(it) }; content=null; right=null
         binding.sectionTitle.text=category; binding.contentTitle.text=category
         if(category!=world && category!=trial && category!=iptv && category!=iptvTrial && category!=settings && category !in permanentBuckets) { binding.contentDescription.text="Bu kategoriye henüz yayın eklenmedi."; return }
@@ -633,7 +634,7 @@ class MainActivity : Activity() {
         setOnItemClickListener { _,_,i,_->action(i) }
     }
     private fun renderRight() {
-        val r=right ?: return; r.removeAllViews(); if(isVod()) { renderMovies(r); return }; r.addView(text(if(category==iptvTrial || (category==trial && trialQuery.isNotBlank())) "DENEME KANALLARI" else if(category==turkey) turkeyGroup ?: "TÜM TÜRKİYE KANALLARI" else if(category==news) newsGroup ?: "TÜM HABER KANALLARI" else if(category==sports) sportGroup ?: "TÜM SPOR KANALLARI" else if(category==iptv || category in permanentBuckets) "KANAL LİSTESİ" else if(category==trial) { if(trialCountry=="ALL") "Tüm Kanallar" else countryName(trialCountry) } else if(category==world && trialQuery.isNotBlank()) "ARAMA SONUÇLARI" else countryName(country)))
+        val r=right ?: return; posterPool.queue.clear(); r.removeAllViews(); if(isVod()) { renderMovies(r); return }; r.addView(text(if(category==iptvTrial || (category==trial && trialQuery.isNotBlank())) "DENEME KANALLARI" else if(category==turkey) turkeyGroup ?: "TÜM TÜRKİYE KANALLARI" else if(category==news) newsGroup ?: "TÜM HABER KANALLARI" else if(category==sports) sportGroup ?: "TÜM SPOR KANALLARI" else if(category==iptv || category in permanentBuckets) "KANAL LİSTESİ" else if(category==trial) { if(trialCountry=="ALL") "Tüm Kanallar" else countryName(trialCountry) } else if(category==world && trialQuery.isNotBlank()) "ARAMA SONUÇLARI" else countryName(country)))
         val a=active(); if(a.isEmpty()) r.addView(text("Henüz kanal bulunamadı."))
         else r.addView(channelList(a) { openVideo(it,a) },LinearLayout.LayoutParams(-1,0,1f))
     }
@@ -1795,7 +1796,7 @@ class MainActivity : Activity() {
     override fun onWindowFocusChanged(hasFocus:Boolean) { super.onWindowFocusChanged(hasFocus); if(hasFocus) scheduleSaver() else { idleHandler.removeCallbacks(idleTask); dismissSaver() } }
     override fun onUserInteraction() { super.onUserInteraction(); scheduleSaver() }
     override fun onPause() { resumed=false; dismissStartup(); idleHandler.removeCallbacks(idleTask); dismissSaver(); wakeKey=-1; saveMoviePosition(); super.onPause() }
-    override fun onTrimMemory(level:Int) { super.onTrimMemory(level); if(level>=10) posterCache.evictAll() }
+    override fun onTrimMemory(level:Int) { super.onTrimMemory(level); if(level>=10) { posterPool.queue.clear(); posterCache.evictAll() } }
     private inner class GlobeArt(private val animated:Boolean):android.graphics.drawable.Drawable() {
         private val paint=android.graphics.Paint(3)
         private val flags=listOf("TR","DE","FR","GB","US","CA","JP","BR","AU","IN","KR","IT","ES","ZA").map { flag(it) }
