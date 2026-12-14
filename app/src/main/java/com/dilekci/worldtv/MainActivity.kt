@@ -17,6 +17,33 @@ import java.util.Locale
 
 class MainActivity : Activity() {
     private lateinit var binding: ActivityMainBinding
+    private var homeVisible = false
+    private var homeGrid: GridView? = null
+    private var homeMenuOpen = false
+    private fun menuView(): View = binding.root.getChildAt(0)
+    private fun showHome() {
+        closeVideo()
+        category=cinema; movieGroup=null; trialQuery=""
+        homeVisible=true; homeMenuOpen=false
+        menuView().visibility=View.GONE
+        binding.sectionTitle.visibility=View.GONE
+        binding.contentTitle.visibility=View.GONE
+        binding.contentDescription.visibility=View.GONE
+        render()
+    }
+    private fun leaveHome() {
+        homeVisible=false; homeMenuOpen=false; homeGrid=null
+        menuView().visibility=View.VISIBLE
+        binding.sectionTitle.visibility=View.VISIBLE
+        binding.contentTitle.visibility=View.VISIBLE
+        binding.contentDescription.visibility=View.VISIBLE
+    }
+    private fun toggleHomeMenu(open:Boolean) {
+        homeMenuOpen=open
+        menuView().visibility=if(open) View.VISIBLE else View.GONE
+        if(open) binding.sectionContainer.getChildAt(0)?.requestFocus()
+        else homeGrid?.requestFocus() ?: content?.requestFocus()
+    }
     private var movieGroup: String? = null
     private val posterCache = object:android.util.LruCache<String,android.graphics.Bitmap>(12*1024*1024) {
         override fun sizeOf(key:String,value:android.graphics.Bitmap):Int = value.allocationByteCount
@@ -158,13 +185,14 @@ class MainActivity : Activity() {
         restoreIptvSelection()
         binding.sectionContainer.removeAllViews(); binding.primaryAction.visibility=View.GONE; binding.secondaryAction.visibility=View.GONE
         categories.forEach { c -> binding.sectionContainer.addView(item(c,17f) { select(c) }) }
-        select(world); binding.sectionContainer.getChildAt(1)?.requestFocus()
+        binding.sectionContainer.addView(item("🏠 Ana Ekran",17f) { showHome() },0)
+        showHome()
         binding.root.background=GlobeArt(false)
         if(state==null) showStartup()
     }
     private fun text(s:String)=TextView(this).apply { text=s; textSize=19f; setTextColor(-1); setPadding(dp(8),dp(8),dp(8),dp(8)) }
     private fun item(s:String,size:Float=19f,action:()->Unit)=text(s).apply { textSize=size; isFocusable=true; isClickable=true; setBackgroundResource(R.drawable.nav_item_background); setOnClickListener { action() } }
-    private fun select(c:String) { closeVideo(); if(c==iptv && source==Source.FILE && selectedFile==null && bucketCount("saved_iptv")>0) { selectedFile=permanentIptvId; group="Tüm Kanallar" }; category=c; trialQuery=""; movieGroup=null; sportGroup=null; newsGroup=null; favoriteGroup=null; turkeyGroup=null; if(c==trial) trialCountry="ALL"; render(); if(c==trial && !trialRefreshed) loadTrials() }
+    private fun select(c:String) { leaveHome(); closeVideo(); if(c==iptv && source==Source.FILE && selectedFile==null && bucketCount("saved_iptv")>0) { selectedFile=permanentIptvId; group="Tüm Kanallar" }; category=c; trialQuery=""; movieGroup=null; sportGroup=null; newsGroup=null; favoriteGroup=null; turkeyGroup=null; if(c==trial) trialCountry="ALL"; render(); if(c==trial && !trialRefreshed) loadTrials() }
     private fun render() {
         posterPool.queue.clear()
         content?.let { (it.parent as? LinearLayout)?.removeView(it) }; content=null; right=null
@@ -172,6 +200,13 @@ class MainActivity : Activity() {
         if(category!=world && category!=trial && category!=iptv && category!=iptvTrial && category!=settings && category !in permanentBuckets) { binding.contentDescription.text="Bu kategoriye henüz yayın eklenmedi."; return }
         val row=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL; setPadding(0,dp(16),0,0) }
         (binding.contentDescription.parent as LinearLayout).addView(row,LinearLayout.LayoutParams(-1,0,1f)); content=row
+        if(homeVisible) {
+            val full=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; isFocusableInTouchMode=true }
+            row.addView(full,LinearLayout.LayoutParams(-1,-1)); right=full
+            renderMovies(full)
+            homeGrid?.requestFocus() ?: full.requestFocus()
+            return
+        }
         if(category==settings) { renderSettings(row); return }
         val left=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }; val r=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
         row.addView(ScrollView(this).apply { addView(left) },LinearLayout.LayoutParams(0,-1,1f))
@@ -642,10 +677,10 @@ class MainActivity : Activity() {
     }
     private fun renderMovies(r:LinearLayout) {
         val a=active()
-        r.addView(text("${when(category) { series->"DİZİLER"; docs->"BELGESELLER"; else->"FİLMLER" }} • ${a.size}"))
-        if(a.isEmpty()) { r.addView(text("Henüz kayıt yok. İzinli listenizi ekleyin.")); return }
+        if(!homeVisible) r.addView(text("${when(category) { series->"DİZİLER"; docs->"BELGESELLER"; else->"FİLMLER" }} • ${a.size}"))
+        if(a.isEmpty()) { homeGrid=null; r.addView(text("Henüz film yok. Sol ok ile Sinema bölümünü açıp izinli film listenizi ekleyin.")); return }
         val grid=GridView(this).apply {
-            numColumns=3; horizontalSpacing=dp(8); verticalSpacing=dp(8); stretchMode=GridView.STRETCH_COLUMN_WIDTH
+            numColumns=if(homeVisible) 6 else 3; horizontalSpacing=dp(8); verticalSpacing=dp(8); stretchMode=GridView.STRETCH_COLUMN_WIDTH
             adapter=object:BaseAdapter() {
                 override fun getCount()=a.size
                 override fun getItem(position:Int)=a[position]
@@ -664,6 +699,7 @@ class MainActivity : Activity() {
             }
             setOnItemClickListener { _,_,i,_->openVideo(i,a) }
         }
+        if(homeVisible) homeGrid=grid
         r.addView(grid,LinearLayout.LayoutParams(-1,0,1f))
     }
     private fun chooseMovieGroup() {
@@ -1799,7 +1835,7 @@ class MainActivity : Activity() {
         idleHandler.removeCallbacks(startupEnd)
         val v=startup ?: return
         startup=null; v.background=null; (v.parent as? ViewGroup)?.removeView(v)
-        binding.sectionContainer.getChildAt(1)?.requestFocus(); scheduleSaver()
+        if(homeVisible) { homeGrid?.requestFocus() ?: right?.requestFocus() } else binding.sectionContainer.getChildAt(1)?.requestFocus(); scheduleSaver()
     }
     private var resumed=false
     private var wakeKey=-1
@@ -1851,6 +1887,12 @@ class MainActivity : Activity() {
         if(saver!=null) { wakeKey=if(event.action==KeyEvent.ACTION_DOWN) event.keyCode else -1; dismissSaver(); scheduleSaver(); return true }
         if(event.keyCode==wakeKey) { if(event.action==KeyEvent.ACTION_UP) wakeKey=-1; return true }
         scheduleSaver()
+        if(screen==null && event.action==KeyEvent.ACTION_DOWN) {
+            if(homeVisible) {
+                if(homeMenuOpen && (event.keyCode==KeyEvent.KEYCODE_DPAD_RIGHT || event.keyCode==KeyEvent.KEYCODE_BACK)) { toggleHomeMenu(false); return true }
+                if(!homeMenuOpen && event.keyCode==KeyEvent.KEYCODE_DPAD_LEFT && (homeGrid==null || (homeGrid?.selectedItemPosition ?: 0).coerceAtLeast(0)%6==0)) { toggleHomeMenu(true); return true }
+            } else if(event.keyCode==KeyEvent.KEYCODE_BACK) { showHome(); return true }
+        }
         if(screen!=null && playbackVod()) {
             val key=event.keyCode
             if(key in listOf(KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT,KeyEvent.KEYCODE_DPAD_UP,KeyEvent.KEYCODE_DPAD_DOWN,KeyEvent.KEYCODE_DPAD_CENTER,KeyEvent.KEYCODE_ENTER)) {
@@ -1873,7 +1915,7 @@ class MainActivity : Activity() {
         if(screen!=null) {
             val ok=event.keyCode==KeyEvent.KEYCODE_DPAD_CENTER || event.keyCode==KeyEvent.KEYCODE_ENTER
             if(ok && panel==null) { if(event.action==KeyEvent.ACTION_UP && !event.isCanceled) { if(event.eventTime-event.downTime>=700) { saveTrial() } else player?.let { togglePlayback(it) } }; return true }
-            if(event.action==KeyEvent.ACTION_DOWN) when(event.keyCode) { KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT -> { side(); return true }; KeyEvent.KEYCODE_BACK -> { if(panel!=null) hideSide() else { closeVideo(); render(); binding.sectionContainer.getChildAt(categories.indexOf(category))?.requestFocus() }; return true } }
+            if(event.action==KeyEvent.ACTION_DOWN) when(event.keyCode) { KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT -> { side(); return true }; KeyEvent.KEYCODE_BACK -> { if(panel!=null) hideSide() else { closeVideo(); render(); if(homeVisible) { homeGrid?.requestFocus() ?: right?.requestFocus() } else binding.sectionContainer.getChildAt(categories.indexOf(category)+1)?.requestFocus() }; return true } }
         }; return super.dispatchKeyEvent(event)
     }
     override fun onDestroy() { dismissStartup(); idleHandler.removeCallbacksAndMessages(null); dismissSaver(); posterPool.shutdownNow(); posterCache.evictAll(); closeVideo(); super.onDestroy() }
