@@ -299,7 +299,8 @@ class MainActivity : Activity() {
                 if(i>=5) { extras[i-5].second.invoke(); return@setItems }
                 when(i) {
                     0 -> when(target) {
-                        world,trial -> m3uTrial(true)
+                        world -> permanentWorldUrl()
+                        trial -> m3uTrial(true)
                         iptvTrial -> m3uTrial()
                         iptv -> namedIptvUrl()
                         turkey -> turkeyUrl()
@@ -309,7 +310,8 @@ class MainActivity : Activity() {
                         else -> movieUrl()
                     }
                     1 -> when(target) {
-                        world,trial -> chooseImportCountry { c -> pendingWorldCountry=c; pickFile(502) }
+                        world -> pickFile(512)
+                        trial -> { pendingWorldCountry=null; pickFile(502) }
                         iptvTrial -> pickFile(503)
                         iptv -> pickFile(510)
                         turkey -> pickFile(509)
@@ -1424,7 +1426,7 @@ class MainActivity : Activity() {
                     0,3 -> pickManagedCountry(isTrial) { c -> pickManagedChannel(isTrial,c,i==3) }
                     1 -> pickManagedCountry(isTrial) { c -> confirmWorldDelete(isTrial,c,null) }
                     2 -> confirmWorldDelete(isTrial,null,null)
-                    4 -> if(isTrial) m3uTrial(true) else select(trial)
+                    4 -> if(isTrial) m3uTrial(true) else permanentWorldUrl()
                     5 -> pickManagedCountry(isTrial) { c -> pickManagedChannel(isTrial,c,false,true) }
                     6 -> chooseMultiDelete(title)
                 }
@@ -1729,9 +1731,48 @@ class MainActivity : Activity() {
             runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { progress.dismiss(); refreshDb(); select(if(isWorld) trial else iptvTrial); toast(message) } }
         }.start()
     }
+    private val worldImportBucket = "world_import_staging"
+    private fun mergePermanentWorld(load:(String)->Int):Pair<List<Channel>,Int> {
+        val old=channels.toList()
+        db.delete("ch","bucket=?",arrayOf(worldImportBucket))
+        try {
+            load(worldImportBucket)
+            val result=old.toMutableList()
+            val urls=old.mapTo(HashSet<String>()) { it.url }
+            val names=old.mapTo(HashSet<Pair<String,String>>()) { it.country to it.name.lowercase(Locale.ROOT) }
+            for(c in dbList(worldImportBucket)) {
+                val key=c.country to c.name.lowercase(Locale.ROOT)
+                if(c.url !in urls && key !in names) {
+                    result.add(c); urls.add(c.url); names.add(key)
+                    if(result.size>150000) throw ListLimit()
+                }
+            }
+            check(write("world_management_v1","channels",result))
+            return result to (result.size-old.size)
+        } finally { db.delete("ch","bucket=?",arrayOf(worldImportBucket)) }
+    }
+    private fun applyPermanentWorld(result:Pair<List<Channel>,Int>) {
+        channels.clear(); channels.addAll(result.first)
+        saved.clear(); saved.addAll(result.first)
+        select(world)
+    }
+    private fun permanentWorldUrl() {
+        val e=input("İzinli M3U veya M3U8 URL")
+        AlertDialog.Builder(this).setTitle("Dünya TV listesi yükle").setView(e).setPositiveButton("Yükle") { _,_ ->
+            val u=e.text.toString().trim()
+            if(busy || trialBusy || !(u.startsWith("https://") || u.startsWith("http://"))) { toast("Geçerli URL girin veya işlemin bitmesini bekleyin"); return@setPositiveButton }
+            busy=true
+            val progress=AlertDialog.Builder(this).setMessage("Dünya TV listesi yükleniyor...").setCancelable(false).create(); progress.show()
+            Thread {
+                var result:Pair<List<Channel>,Int>?=null
+                val message=try { val next=mergePermanentWorld { bucket -> importRemotePlaylist(u,bucket) }; result=next; "${next.second} yeni kanal eklendi" } catch(ex:Exception) { connectionError(ex) }
+                runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { progress.dismiss(); result?.let { applyPermanentWorld(it) }; toast(message) } }
+            }.start()
+        }.setNegativeButton("İptal",null).show()
+    }
     private fun m3uTrial(isWorld:Boolean=false) {
         val e=input("M3U veya M3U8 URL")
-        AlertDialog.Builder(this).setTitle("M3U URL ile Deneme").setView(e).setPositiveButton("Bağlan") { _,_ -> if(isWorld) { val url=e.text.toString().trim(); chooseImportCountry { c -> importTrialUrl(url,true,c) } } else importTrialUrl(e.text.toString().trim(),false) }.setNegativeButton("İptal",null).show()
+        AlertDialog.Builder(this).setTitle("M3U URL ile Deneme").setView(e).setPositiveButton("Bağlan") { _,_ -> if(isWorld) { importTrialUrl(e.text.toString().trim(),true) } else importTrialUrl(e.text.toString().trim(),false) }.setNegativeButton("İptal",null).show()
     }
     private var pendingWorldCountry:String?=null
     private fun chooseImportCountry(action:(String?)->Unit) {
@@ -1746,10 +1787,13 @@ class MainActivity : Activity() {
     }
     private fun pickFile(request:Int=501) { try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="*/*" },request) } catch(e:Exception) { toast("Dosya seçici bulunamadı") } }
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?) {
-        super.onActivityResult(requestCode,resultCode,data); if(requestCode !in 501..511) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy) { toast("Liste yükleniyor"); return }; busy=true
+        super.onActivityResult(requestCode,resultCode,data); if(requestCode !in 501..512) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy) { toast("Liste yükleniyor"); return }; busy=true
         val manualCountry=if(requestCode==502) pendingWorldCountry else null; pendingWorldCountry=null
         Thread { try { val filename=contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use { c -> if(c.moveToFirst()) c.getString(0) else null } ?: "M3U dosyası"
-            if(requestCode==510) {
+            if(requestCode==512) {
+                val next=mergePermanentWorld { bucket -> contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { importDb(bucket,it,null) } ?: error("Dosya okunamadı") }
+                runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { applyPermanentWorld(next); toast("${next.second} yeni kanal: $filename") } }
+            } else if(requestCode==510) {
                 runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) askNamedTitle(filename) { title -> importNamed(title,null,uri) } }
             } else if(requestCode==501) {
                 val a=contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { parse(it) } ?: error("Dosya okunamadı")
@@ -2006,11 +2050,19 @@ class MainActivity : Activity() {
         val id=idAttr.find(line)?.groupValues?.get(1).orEmpty()
         if(id.contains('.')) lookup(id.substringAfterLast('.'))?.let { return it }
         val groups=grp.split(';','|').mapNotNull { lookup(it) }.distinct()
-        return if(groups.size==1) groups[0] else if(groups.size>1) "ZZ" else fallback
+        if(groups.size==1) return groups[0]
+        if(groups.size>1) return "ZZ"
+        val name=line.substringAfterLast(',').trim()
+        val known=allowed.filterValues { names -> names.split('|').any { it.equals(name,true) } }.keys
+        if(known.size==1) return known.first()
+        val prefix=Regex("^([A-Za-z]{2})\\s*[:|]\\s*").find(name)?.groupValues?.get(1)
+        if(prefix!=null) lookup(prefix)?.let { return it }
+        return fallback
     }
     private fun importDb(bucket:String,reader:java.io.BufferedReader,base:String?,manualCountry:String?=null):Int {
         val root=base?.let { URL(it) }
-        val fallback=if(bucket=="world") manualCountry ?: (root?.takeIf { it.host.equals("iptv-org.github.io",true) }?.path?.let { Regex("/iptv/countries/([a-zA-Z]{2})\\.m3u8?$").find(it)?.groupValues?.get(1)?.uppercase(Locale.ROOT) }?.takeIf { it in codes } ?: "ZZ") else "IPTV"
+        val worldImport=bucket=="world" || bucket==worldImportBucket
+        val fallback=if(worldImport) manualCountry ?: (root?.takeIf { it.host.equals("iptv-org.github.io",true) }?.path?.let { Regex("/iptv/countries/([a-zA-Z]{2})\\.m3u8?$").find(it)?.groupValues?.get(1)?.uppercase(Locale.ROOT) }?.takeIf { it in codes } ?: "ZZ") else "IPTV"
         var country=fallback
         val gr=Regex("group-title=\"([^\"]*)\"",RegexOption.IGNORE_CASE)
         var name=""; var grp="Genel"; var first=true; var total=0L; var added=0; var count=0; var logo=""
@@ -2033,12 +2085,12 @@ class MainActivity : Activity() {
                     if(base==null || added>0) error("HLS playlist")
                     if(insert(Channel("HLS Yayını",base,country,true))) { added++; count++ }; if(count>150000) throw ListLimit(); break
                 }
-                if(line.startsWith("#EXTINF:")) { logo=if(bucket in listOf("saved_movies","saved_series","saved_docs")) logoAttr.find(line)?.groupValues?.get(1).orEmpty() else ""; name=line.substringAfterLast(',').trim(); grp=gr.find(line)?.groupValues?.get(1)?.ifBlank { "Genel" } ?: "Genel"; country=if(bucket=="world" && manualCountry==null) detectCountry(line,grp,fallback) else fallback }
+                if(line.startsWith("#EXTINF:")) { logo=if(bucket in listOf("saved_movies","saved_series","saved_docs")) logoAttr.find(line)?.groupValues?.get(1).orEmpty() else ""; name=line.substringAfterLast(',').trim(); grp=gr.find(line)?.groupValues?.get(1)?.ifBlank { "Genel" } ?: "Genel"; country=if(worldImport && manualCountry==null) detectCountry(line,grp,fallback) else fallback }
                 else if(!line.startsWith("#")) {
                     val u=try { if(root!=null) URL(root,line).toString() else line } catch(e:Exception) { line }
                     if(u.startsWith("https://") || u.startsWith("http://")) {
                         if(insert(Channel(name.ifBlank { "Kanal ${count+1}" },u,country,u.substringBefore('?').endsWith(".m3u8",true),grp))) { count++; added++; if(count>150000) throw ListLimit() }
-                        else if(bucket=="world" && country in codes) {
+                        else if(worldImport && country in codes) {
                             val values=android.content.ContentValues().apply { put("country",country) }
                             if(manualCountry!=null) db.update("ch",values,"bucket=? AND url=?",arrayOf(bucket,u))
                             else db.update("ch",values,"bucket=? AND url=? AND country=?",arrayOf(bucket,u,"ZZ"))
