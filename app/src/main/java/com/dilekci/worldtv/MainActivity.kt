@@ -192,7 +192,7 @@ class MainActivity : Activity() {
     }
     private fun text(s:String)=TextView(this).apply { text=s; textSize=19f; setTextColor(-1); setPadding(dp(8),dp(8),dp(8),dp(8)) }
     private fun item(s:String,size:Float=19f,action:()->Unit)=text(s).apply { textSize=size; isFocusable=true; isClickable=true; setBackgroundResource(R.drawable.nav_item_background); setOnClickListener { action() } }
-    private fun select(c:String) { leaveHome(); closeVideo(); if(c==iptv && source==Source.FILE && selectedFile==null && bucketCount("saved_iptv")>0) { selectedFile=permanentIptvId; group="Tüm Kanallar" }; category=c; trialQuery=""; movieGroup=null; sportGroup=null; newsGroup=null; favoriteGroup=null; turkeyGroup=null; if(c==trial) trialCountry="ALL"; render(); if(c==trial && !trialRefreshed) loadTrials() }
+    private fun select(c:String) { leaveHome(); closeVideo(); if(c==iptv && source==Source.FILE && selectedFile==null && bucketCount("saved_iptv")>0) { selectedFile=permanentIptvId; group="Tüm Kanallar" }; category=c; trialQuery=""; movieGroup=null; sportGroup=null; newsGroup=null; favoriteGroup=null; turkeyGroup=null; if(c==trial) trialCountry="ALL"; render(); if(c==trial && !trialRefreshed && !busy) loadTrials() }
     private fun render() {
         posterPool.queue.clear()
         content?.let { (it.parent as? LinearLayout)?.removeView(it) }; content=null; right=null
@@ -785,7 +785,7 @@ class MainActivity : Activity() {
             val u=e.text.toString().trim()
             if(busy || (!u.startsWith("https://") && !u.startsWith("http://"))) { toast("Geçerli URL girin veya işlemin bitmesini bekleyin"); return@setPositiveButton }
             busy=true
-            val progress=AlertDialog.Builder(this).setMessage("Spor listesi yükleniyor...").setCancelable(false).create(); progress.show()
+            val progress=importStatus("Spor listesi yükleniyor...")
             Thread {
                 val message=try { "${importRemotePlaylist(u,"saved_sports")} spor kanalı eklendi" } catch(ex:Exception) { connectionError(ex) }
                 runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { progress.dismiss(); select(sports); toast(message) } }
@@ -818,7 +818,7 @@ class MainActivity : Activity() {
             val u=e.text.toString().trim()
             if(busy || (!u.startsWith("https://") && !u.startsWith("http://"))) { toast("Geçerli URL girin veya işlemin bitmesini bekleyin"); return@setPositiveButton }
             busy=true
-            val progress=AlertDialog.Builder(this).setMessage("Türkiye listesi yükleniyor...").setCancelable(false).create(); progress.show()
+            val progress=importStatus("Türkiye listesi yükleniyor...")
             Thread {
                 val message=try { "${importRemotePlaylist(u,"saved_tr")} Türkiye kanalı eklendi" } catch(ex:Exception) { connectionError(ex) }
                 runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { progress.dismiss(); select(turkey); toast(message) } }
@@ -851,7 +851,7 @@ class MainActivity : Activity() {
             val u=e.text.toString().trim()
             if(busy || (!u.startsWith("https://") && !u.startsWith("http://"))) { toast("Geçerli URL girin veya işlemin bitmesini bekleyin"); return@setPositiveButton }
             busy=true
-            val progress=AlertDialog.Builder(this).setMessage("Haber listesi yükleniyor...").setCancelable(false).create(); progress.show()
+            val progress=importStatus("Haber listesi yükleniyor...")
             Thread {
                 val message=try { "${importRemotePlaylist(u,"saved_news")} haber kanalı eklendi" } catch(ex:Exception) { connectionError(ex) }
                 runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { progress.dismiss(); select(news); toast(message) } }
@@ -865,7 +865,7 @@ class MainActivity : Activity() {
             if(busy || !u.startsWith("https://") && !u.startsWith("http://")) { toast("Geçerli URL girin veya işlemin bitmesini bekleyin"); return@setPositiveButton }
             val target=category; val bucket=vodBucket(); val label=vodName()
             busy=true
-            val progress=AlertDialog.Builder(this).setMessage("${vodName()} listesi yükleniyor...").setCancelable(false).create(); progress.show()
+            val progress=importStatus("${vodName()} listesi yükleniyor...")
             Thread {
                 val message=try { "${importRemotePlaylist(u,bucket)} $label eklendi" } catch(ex:Exception) { connectionError(ex) }
                 runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { progress.dismiss(); select(target); toast(message) } }
@@ -909,7 +909,7 @@ class MainActivity : Activity() {
         if(busy) return
         busy=true
         val bucket="named_iptv_"+java.util.UUID.randomUUID().toString()
-        val progress=AlertDialog.Builder(this).setMessage("IPTV listesi yükleniyor...").setCancelable(false).create(); progress.show()
+        val progress=importStatus("IPTV listesi yükleniyor...")
         Thread {
             var ok=false
             val message=try {
@@ -1118,6 +1118,7 @@ class MainActivity : Activity() {
     private fun hideSide() { panel?.let { (it.parent as? FrameLayout)?.removeView(it) }; panel=null; screen?.requestFocus() }
     private fun closeVideo() { hidePlaybackOverlay(); saveMoviePosition(); retryHandler.removeCallbacksAndMessages(null); hideSide(); player?.release(); player=null; screen?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }; screen=null; playing=emptyList(); confirmed=false }
     private fun saveTrial() {
+        if(busy) { toast("Liste işlemi devam ediyor"); return }
         if(category==favorites) { toast("Kanal zaten Favoriler bölümünde"); return }
         if(category!=trial && category!=iptvTrial) { offerFavorite(); return }
         val c=playing.getOrNull(current) ?: return
@@ -1714,12 +1715,22 @@ class MainActivity : Activity() {
         is java.net.MalformedURLException -> "Sunucu adresi geçersiz"
         else -> "Liste okunamadı (${e.javaClass.simpleName})"
     }
+    // Import status must not capture DPAD focus or dim the TV interface.
+    private fun importStatus(message:String):AlertDialog {
+        val d=AlertDialog.Builder(this).setMessage(message).setCancelable(false).create()
+        d.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE)
+        d.window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+        d.show()
+        d.window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+        d.window?.setGravity(android.view.Gravity.BOTTOM)
+        return d
+    }
     private fun input(h:String)=EditText(this).apply { hint=h; setSingleLine(true); textSize=18f }
     private fun importTrialUrl(u:String,isWorld:Boolean,manualCountry:String?=null) {
         val bucket=if(isWorld) "world" else "iptv"
         if(!u.startsWith("https://") && !u.startsWith("http://")) { toast("Geçerli URL girin"); return }
         if(busy) { toast("Liste yükleniyor"); return }; busy=true
-        val progress=AlertDialog.Builder(this).setTitle("Deneme listesi yükleniyor").setMessage("Lütfen bekleyin...").setCancelable(false).create(); progress.show()
+        val progress=importStatus("Lütfen bekleyin...")
         Thread {
             val message=try {
                 val n=try { importRemotePlaylist(u,bucket,manualCountry) } catch(e:PlaylistTimeout) {
@@ -1762,7 +1773,7 @@ class MainActivity : Activity() {
             val u=e.text.toString().trim()
             if(busy || trialBusy || !(u.startsWith("https://") || u.startsWith("http://"))) { toast("Geçerli URL girin veya işlemin bitmesini bekleyin"); return@setPositiveButton }
             busy=true
-            val progress=AlertDialog.Builder(this).setMessage("Dünya TV listesi yükleniyor...").setCancelable(false).create(); progress.show()
+            val progress=importStatus("Dünya TV listesi yükleniyor...")
             Thread {
                 var result:Pair<List<Channel>,Int>?=null
                 val message=try { val next=mergePermanentWorld { bucket -> importRemotePlaylist(u,bucket) }; result=next; "${next.second} yeni kanal eklendi" } catch(ex:Exception) { connectionError(ex) }
@@ -1787,22 +1798,23 @@ class MainActivity : Activity() {
     }
     private fun pickFile(request:Int=501) { try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="*/*" },request) } catch(e:Exception) { toast("Dosya seçici bulunamadı") } }
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?) {
-        super.onActivityResult(requestCode,resultCode,data); if(requestCode !in 501..512) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy) { toast("Liste yükleniyor"); return }; busy=true
+        super.onActivityResult(requestCode,resultCode,data); if(requestCode !in 501..512) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy || trialBusy) { toast("Liste yükleniyor"); return }; busy=true
         val manualCountry=if(requestCode==502) pendingWorldCountry else null; pendingWorldCountry=null
+        val progress=importStatus("M3U dosyası yükleniyor...")
         Thread { try { val filename=contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use { c -> if(c.moveToFirst()) c.getString(0) else null } ?: "M3U dosyası"
             if(requestCode==512) {
                 val next=mergePermanentWorld { bucket -> contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { importDb(bucket,it,null) } ?: error("Dosya okunamadı") }
-                runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { applyPermanentWorld(next); toast("${next.second} yeni kanal: $filename") } }
+                runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { progress.dismiss(); applyPermanentWorld(next); toast("${next.second} yeni kanal: $filename") } }
             } else if(requestCode==510) {
-                runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) askNamedTitle(filename) { title -> importNamed(title,null,uri) } }
+                runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { progress.dismiss(); askNamedTitle(filename) { title -> importNamed(title,null,uri) } } }
             } else if(requestCode==501) {
                 val a=contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { parse(it) } ?: error("Dosya okunamadı")
-                runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) saveFile(filename,a) }
+                runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { progress.dismiss(); saveFile(filename,a) } }
             } else {
                 val key=when(requestCode) { 502->"world"; 504->"saved_movies"; 505->"saved_series"; 506->"saved_docs"; 507->"saved_sports"; 508->"saved_news"; 509->"saved_tr"; 511->"saved_favorites"; else->"iptv" }
                 val n=contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { importDb(key,it,null,manualCountry) } ?: error("Dosya okunamadı")
-                runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { refreshDb(); select(when(requestCode) { 502->trial; 504->cinema; 505->series; 506->docs; 507->sports; 508->news; 509->turkey; 511->favorites; else->iptvTrial }); toast("$n yeni kanal: $filename") } }
-            } } catch(e:Exception) { runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) toast(connectionError(e)) } } }.start()
+                runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { progress.dismiss(); refreshDb(); select(when(requestCode) { 502->trial; 504->cinema; 505->series; 506->docs; 507->sports; 508->news; 509->turkey; 511->favorites; else->iptvTrial }); toast("$n yeni kanal: $filename") } }
+            } } catch(e:Exception) { runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { progress.dismiss(); toast(connectionError(e)) } } } }.start()
     }
     private fun loadFiles() {
         val prefs=getSharedPreferences("iptv_saved",MODE_PRIVATE)
@@ -1972,7 +1984,7 @@ class MainActivity : Activity() {
                 db.execSQL("CREATE TABLE migrated(bucket TEXT PRIMARY KEY)")
             }
             override fun onUpgrade(db:android.database.sqlite.SQLiteDatabase,oldVersion:Int,newVersion:Int) { error("Unsupported database version") }
-        }
+        }.apply { setWriteAheadLoggingEnabled(true) }
     }
     private val db get() = dbHelper.writableDatabase
     private fun initMoviePosters() { db.execSQL("CREATE TABLE IF NOT EXISTS movie_posters(url TEXT PRIMARY KEY,image TEXT NOT NULL)"); db.execSQL("CREATE TABLE IF NOT EXISTS series_posters(url TEXT PRIMARY KEY,image TEXT NOT NULL)"); db.execSQL("CREATE TABLE IF NOT EXISTS docs_posters(url TEXT PRIMARY KEY,image TEXT NOT NULL)") }
@@ -2041,6 +2053,12 @@ class MainActivity : Activity() {
     }
     private val countryAttr=Regex("""tvg-country="([^"]*)"""" ,RegexOption.IGNORE_CASE)
     private val idAttr=Regex("""tvg-id="([^"]*)"""" ,RegexOption.IGNORE_CASE)
+    private val knownCountryNames by lazy {
+        val map=mutableMapOf<String,MutableSet<String>>()
+        allowed.forEach { (code,names) -> names.split('|').forEach { name -> map.getOrPut(name.lowercase(Locale.ROOT)) { mutableSetOf() }.add(code) } }
+        map
+    }
+    private val countryPrefix=Regex("^([A-Za-z]{2})\\s*[:|]\\s*")
     private fun detectCountry(line:String,grp:String,fallback:String):String {
         fun lookup(v:String):String?=countryLookup[v.trim().lowercase(Locale.ROOT)]
         val explicit=countryAttr.find(line)?.groupValues?.get(1).orEmpty()
@@ -2053,9 +2071,9 @@ class MainActivity : Activity() {
         if(groups.size==1) return groups[0]
         if(groups.size>1) return "ZZ"
         val name=line.substringAfterLast(',').trim()
-        val known=allowed.filterValues { names -> names.split('|').any { it.equals(name,true) } }.keys
-        if(known.size==1) return known.first()
-        val prefix=Regex("^([A-Za-z]{2})\\s*[:|]\\s*").find(name)?.groupValues?.get(1)
+        val known=knownCountryNames[name.lowercase(Locale.ROOT)]
+        if(known?.size==1) return known.first()
+        val prefix=countryPrefix.find(name)?.groupValues?.get(1)
         if(prefix!=null) lookup(prefix)?.let { return it }
         return fallback
     }
@@ -2073,7 +2091,7 @@ class MainActivity : Activity() {
             return statement.executeInsert()!=-1L
         }
         try {
-        db.beginTransaction()
+        db.beginTransactionNonExclusive()
         try {
             count=db.rawQuery("SELECT count(*) FROM ch WHERE bucket=?",arrayOf(bucket)).use { it.moveToFirst(); it.getInt(0) }
             while(true) {
