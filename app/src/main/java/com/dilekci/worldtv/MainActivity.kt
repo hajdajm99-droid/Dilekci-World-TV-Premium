@@ -193,7 +193,12 @@ class MainActivity : Activity() {
     private fun text(s:String)=TextView(this).apply { text=s; textSize=19f; setTextColor(-1); setPadding(dp(8),dp(8),dp(8),dp(8)) }
     private fun item(s:String,size:Float=19f,action:()->Unit)=text(s).apply { textSize=size; isFocusable=true; isClickable=true; setBackgroundResource(R.drawable.nav_item_background); setOnClickListener { action() } }
     private fun select(c:String) { leaveHome(); closeVideo(); if(c==iptv && source==Source.FILE && selectedFile==null && bucketCount("saved_iptv")>0) { selectedFile=permanentIptvId; group="Tüm Kanallar" }; category=c; trialQuery=""; movieGroup=null; sportGroup=null; newsGroup=null; favoriteGroup=null; turkeyGroup=null; if(c==trial) trialCountry="ALL"; render(); if(c==trial && !trialRefreshed && !busy) loadTrials() }
+    private data class SectionMeta(val count:Int=0,val groups:List<String> = emptyList(),val title:String?=null)
+    private val sectionWorker=java.util.concurrent.ThreadPoolExecutor(1,1,0L,java.util.concurrent.TimeUnit.MILLISECONDS,java.util.concurrent.ArrayBlockingQueue<Runnable>(1),java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy())
+    private var sectionRequest=0L
     private fun render() {
+        val generation=++sectionRequest
+        sectionWorker.queue.clear()
         listRequest++; listWorker.queue.clear()
         posterPool.queue.clear()
         content?.let { (it.parent as? LinearLayout)?.removeView(it) }; content=null; right=null
@@ -202,6 +207,7 @@ class MainActivity : Activity() {
         val row=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL; setPadding(0,dp(16),0,0) }
         (binding.contentDescription.parent as LinearLayout).addView(row,LinearLayout.LayoutParams(-1,0,1f)); content=row
         if(homeVisible) {
+            homeGrid=null
             val full=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; isFocusableInTouchMode=true }
             row.addView(full,LinearLayout.LayoutParams(-1,-1)); right=full
             renderMovies(full)
@@ -214,58 +220,98 @@ class MainActivity : Activity() {
         row.addView(r,LinearLayout.LayoutParams(0,-1,1.5f)); right=r
         left.addView(item("📁 Yönetim",17f) { openManagementFolder() })
         left.addView(item(if(isVod()) "🔍 ${vodName()} ara" else if(category==favorites) "🔍 Favori ara" else "🔍 Kanal ara",16f) { searchTrial() })
+        val section=category
+        val loading=text("Bölüm hazırlanıyor…")
+        binding.contentDescription.text="Bölüm hazırlanıyor…"
+        r.addView(loading)
+        val iptvBucket=if(section==iptv) namedBucket() ?: if(isPermanentIptv()) "saved_iptv" else null else null
+        val iptvTitle=if(section!=iptv) null else if(isPermanentIptv()) "Kaydedilen IPTV Kanalları" else if(source==Source.FILE) files.firstOrNull { it.id==selectedFile }?.name ?: "IPTV" else connections.firstOrNull { it.id==selectedConnection }?.name ?: source.title
+        val localIptv=if(section==iptv && iptvBucket==null) allIptv() else emptyList()
+        val worldSnapshot=if(section==world) channels.toList() else emptyList<Channel>()
+        val bucket=if(isVod()) vodBucket() else permanentBuckets[section]
+        val namedId=if(section==iptv) namedBucket() else null
+        if(section==iptv) rememberIptvSelection()
+        sectionWorker.execute {
+            val result=runCatching {
+                val collator=Collator.getInstance(tr)
+                fun groupsOf(b:String):List<String> = db.rawQuery("SELECT DISTINCT ${savedGroupExpression(b)} FROM ch WHERE bucket=?",arrayOf(b)).use { c ->
+                    mutableListOf<String>().apply { while(c.moveToNext()) add(c.getString(0)) }.sortedWith(collator)
+                }
+                fun countryOrder(values:List<String>)=values.map { it to countryName(it) }.sortedWith { a,b -> collator.compare(a.second,b.second) }.map { it.first }
+                when(section) {
+                    iptv -> if(iptvBucket!=null) {
+                        val title=if(namedId!=null) db.rawQuery("SELECT title FROM iptv_named WHERE bucket=?",arrayOf(namedId)).use { if(it.moveToFirst()) it.getString(0) else null } else null
+                        SectionMeta(bucketCount(iptvBucket),listOf("Tüm Kanallar"),title ?: iptvTitle)
+                    } else SectionMeta(localIptv.size,listOf("Tüm Kanallar")+localIptv.asSequence().map { it.group }.distinct().filter { it!="Tüm Kanallar" }.sorted().toList(),iptvTitle)
+                    world -> SectionMeta(worldSnapshot.size,countryOrder(worldSnapshot.map { it.country }.distinct()))
+                    trial -> SectionMeta(worldTrialCount(),countryOrder(dbCountries()))
+                    iptvTrial -> SectionMeta(bucketCount("iptv"))
+                    favorites,sports,turkey,news -> SectionMeta(bucketCount(bucket!!),groupsOf(bucket!!))
+                    else -> SectionMeta(if(bucket!=null) bucketCount(bucket) else 0)
+                }
+            }
+            runOnUiThread {
+                if(!isDestroyed && !isFinishing && sectionRequest==generation && right===r && category==section) {
+                    r.removeView(loading)
+                    val meta=result.getOrNull()
+                    if(meta==null) { binding.contentDescription.text="Bölüm okunamadı. Tekrar seçin."; return@runOnUiThread }
+                    renderSectionMeta(left,meta)
+                    if(screen==null) renderRight()
+                }
+            }
+        }
+    }
+    private fun renderSectionMeta(left:LinearLayout,meta:SectionMeta) {
         if(category==iptvTrial) {
-            binding.contentDescription.text="$importedIptvCount kanal • Kaydetmek için OK uzun basın"
+            binding.contentDescription.text="${meta.count} kanal • Kaydetmek için OK uzun basın"
 
         } else if(category==iptv) {
-            rememberIptvSelection()
-            val f=files.firstOrNull { it.id==selectedFile }
-            binding.contentTitle.text=if(isPermanentIptv()) "Kaydedilen IPTV Kanalları" else if(source==Source.FILE) namedTitle() ?: f?.name ?: "IPTV" else connections.firstOrNull { it.id==selectedConnection }?.name ?: source.title
-            val all=if(namedBucket()!=null || isPermanentIptv()) emptyList() else allIptv(); binding.contentDescription.text="${if(namedBucket()!=null || isPermanentIptv()) bucketCount(namedBucket() ?: "saved_iptv") else all.size} kanal"
+            binding.contentTitle.text=meta.title ?: "IPTV"
+            binding.contentDescription.text="${meta.count} kanal"
             left.addView(text("KATEGORİLER"))
-            val groups=if(isPermanentIptv() || namedBucket()!=null) listOf("Tüm Kanallar") else listOf("Tüm Kanallar")+all.asSequence().map { it.group }.distinct().filter { it!="Tüm Kanallar" }.sorted().toList()
+            val groups=meta.groups
             if(group !in groups) group="Tüm Kanallar"
 
 
             groups.forEach { g -> left.addView(item(g,16f) { group=g; renderRight() }) }
         } else if(category==favorites) {
-            binding.contentDescription.text="${bucketCount("saved_favorites")} favori"
+            binding.contentDescription.text="${meta.count} favori"
             left.addView(item("Tüm Favoriler",16f) { favoriteGroup=null; trialQuery=""; renderRight() })
             left.addView(text("KAYNAK KATEGORİLERİ"))
-            val groups=db.rawQuery("SELECT DISTINCT grp FROM ch WHERE bucket=?",arrayOf("saved_favorites")).use { c -> mutableListOf<String>().apply { while(c.moveToNext()) add(c.getString(0)) } }
-            groups.sortedWith(Collator.getInstance(tr)).forEach { g -> left.addView(item(g,16f) { favoriteGroup=g; trialQuery=""; renderRight() }) }
+            val groups=meta.groups
+            groups.forEach { g -> left.addView(item(g,16f) { favoriteGroup=g; trialQuery=""; renderRight() }) }
         } else if(category==sports) {
-            binding.contentDescription.text="${bucketCount("saved_sports")} spor kanalı"
+            binding.contentDescription.text="${meta.count} spor kanalı"
             left.addView(item("Tüm Spor Kanalları",16f) { sportGroup=null; trialQuery=""; renderRight() })
 
             left.addView(text("SPOR KATEGORİLERİ"))
-            val groups=db.rawQuery("SELECT DISTINCT grp FROM ch WHERE bucket=?",arrayOf("saved_sports")).use { c -> mutableListOf<String>().apply { while(c.moveToNext()) add(c.getString(0)) } }
-            groups.sortedWith(Collator.getInstance(tr)).forEach { g -> left.addView(item(g,16f) { sportGroup=g; trialQuery=""; renderRight() }) }
+            val groups=meta.groups
+            groups.forEach { g -> left.addView(item(g,16f) { sportGroup=g; trialQuery=""; renderRight() }) }
         } else if(category==turkey) {
-            binding.contentDescription.text="${bucketCount("saved_tr")} Türkiye kanalı"
+            binding.contentDescription.text="${meta.count} Türkiye kanalı"
             left.addView(item("Tüm Türkiye Kanalları",16f) { turkeyGroup=null; trialQuery=""; renderRight() })
 
             left.addView(text("TÜRKİYE KATEGORİLERİ"))
-            val groups=db.rawQuery("SELECT DISTINCT ${savedGroupExpression("saved_tr")} FROM ch WHERE bucket=?",arrayOf("saved_tr")).use { c -> mutableListOf<String>().apply { while(c.moveToNext()) add(c.getString(0)) } }
-            (listOf("Ulusal", "Yerel", "Haber", "Spor", "Müzik", "Çocuk")+groups.sortedWith(Collator.getInstance(tr))).distinct().forEach { g -> left.addView(item(g,16f) { turkeyGroup=g; trialQuery=""; renderRight() }) }
+            val groups=meta.groups
+            (listOf("Ulusal", "Yerel", "Haber", "Spor", "Müzik", "Çocuk")+groups).distinct().forEach { g -> left.addView(item(g,16f) { turkeyGroup=g; trialQuery=""; renderRight() }) }
         } else if(category==news) {
-            binding.contentDescription.text="${bucketCount("saved_news")} haber kanalı"
+            binding.contentDescription.text="${meta.count} haber kanalı"
             left.addView(item("Tüm Haber Kanalları",16f) { newsGroup=null; trialQuery=""; renderRight() })
 
             left.addView(text("HABER KATEGORİLERİ"))
-            val groups=db.rawQuery("SELECT DISTINCT grp FROM ch WHERE bucket=?",arrayOf("saved_news")).use { c -> mutableListOf<String>().apply { while(c.moveToNext()) add(c.getString(0)) } }
-            groups.sortedWith(Collator.getInstance(tr)).forEach { g -> left.addView(item(g,16f) { newsGroup=g; trialQuery=""; renderRight() }) }
+            val groups=meta.groups
+            groups.forEach { g -> left.addView(item(g,16f) { newsGroup=g; trialQuery=""; renderRight() }) }
         } else if(isVod()) {
-            binding.contentDescription.text="${bucketCount(vodBucket())} ${vodName().lowercase(tr)}"
+            binding.contentDescription.text="${meta.count} ${vodName().lowercase(tr)}"
             left.addView(item(vodAll(),16f) { movieGroup=null; trialQuery=""; renderRight() })
             left.addView(item("${vodName()} türleri",16f) { chooseMovieGroup() })
 
         } else if(category in permanentBuckets) {
-            binding.contentDescription.text="${bucketCount(permanentBuckets.getValue(category))} kanal"
+            binding.contentDescription.text="${meta.count} kanal"
             left.addView(item("Tüm Kanallar",16f) { trialQuery=""; renderRight() })
         } else {
-            val total=if(category==trial) worldTrialCount() else channels.size; val collator=Collator.getInstance(tr)
-            val countries=(if(category==trial) dbCountries() else channels.map { it.country }.distinct()).map { it to countryName(it) }.sortedWith { a,b -> collator.compare(a.second,b.second) }.map { it.first }
+            val total=meta.count
+            val countries=meta.groups
             binding.contentDescription.text=if(trialBusy && category==trial) "$total kanal • Liste güncelleniyor..." else "$total kanal • ${countries.size} ülke" + if(category==trial) " • Kaydetmek için OK uzun basın" else ""
             if(category==trial) {
 
@@ -279,7 +325,6 @@ class MainActivity : Activity() {
                 countries.forEach { c -> left.addView(item("${flag(c)} ${countryName(c)}") { country=c; trialQuery=""; renderRight() }) }
             }
         }
-        renderRight()
     }
     private fun openManagementFolder() {
         if(busy || trialBusy) { toast("Liste işlemi devam ediyor"); return }
@@ -296,7 +341,7 @@ class MainActivity : Activity() {
         }
         val options=(listOf("M3U URL ile yükleme", "M3U dosyadan yükleme", "Kanal silme", "Kanal taşıma", "İsim değiştirme")+extras.map { it.first }).toMutableList()
         val hasAutoCountry=target==world || target==trial
-        if(hasAutoCountry) options.add(2,"Otomatik Ülke Bulma")
+        if(hasAutoCountry) options.add(2,"Ülke Bulma (Otomatik / Onaylı)")
         AlertDialog.Builder(this).setTitle("$target • Yönetim")
             .setItems(options.toTypedArray()) { _,selected ->
                 if(hasAutoCountry && selected==2) {
@@ -344,10 +389,137 @@ class MainActivity : Activity() {
     // Never delete, merge, rename, or move a record between storage buckets.
     private fun confirmAutoCountry(target:String) {
         if(busy || trialBusy || (target!=world && target!=trial)) return
-        AlertDialog.Builder(this).setTitle("$target • Otomatik Ülke Bulma")
-            .setMessage("Ülkesi belirlenmemiş kanallar kendi kanal adı ve grup bilgisine göre incelenecek. Mevcut ülke atamaları, kanal adresleri ve diğer kayıtlar korunacak.")
-            .setPositiveButton("Başlat") { _,_ -> autoCountry(target) }
-            .setNegativeButton("İptal",null).show()
+        AlertDialog.Builder(this).setTitle("$target • Ülke Bulma")
+            .setItems(arrayOf("Tam Otomatik Ülke Bulma","Onaylı Ülke Bulma (Tek Tek)")) { _,i ->
+                if(i==0) {
+                    AlertDialog.Builder(this).setTitle("Tam otomatik")
+                        .setMessage("Yalnızca ülkesi belirlenmemiş kanallar incelenecek. Mevcut ülke atamaları korunacak.")
+                        .setPositiveButton("Başlat") { _,_ -> autoCountry(target) }
+                        .setNegativeButton("İptal",null).show()
+                } else {
+                    AlertDialog.Builder(this).setTitle("Onaylı ülke bulma")
+                        .setItems(arrayOf("Ülkesi belirlenmemiş kanallar","Tüm kayıtlı kanallar")) { _,scope -> startCountryReview(target,scope==1) }
+                        .setNegativeButton("İptal",null).show()
+                }
+            }.setNegativeButton("İptal",null).show()
+    }
+    private data class ReviewCountry(val key:Long,val name:String,val country:String,val suggestion:String)
+    private class CountryReview(val target:String,val original:List<Channel>,val rows:List<ReviewCountry>) {
+        var position=0
+        val approved=linkedMapOf<Long,String>()
+    }
+    private val reviewCountryCodes by lazy { Collator.getInstance(tr).let { collator -> codes.sortedWith { a,b -> collator.compare(countryName(a),countryName(b)) } } }
+    private fun startCountryReview(target:String,all:Boolean) {
+        if(busy || trialBusy || (target!=world && target!=trial)) return
+        busy=true
+        val original=if(target==world) channels.toList() else emptyList<Channel>()
+        val progress=importStatus("Ülke önerileri hazırlanıyor...")
+        Thread {
+            val result=runCatching {
+                val rows=ArrayList<ReviewCountry>()
+                fun add(key:Long,name:String,country:String,grp:String) {
+                    if(!all && country in codes) return
+                    val proposed=detectStoredCountry(name,grp,"ZZ")
+                    rows.add(ReviewCountry(key,name,country,if(proposed in codes) proposed else if(country in codes) country else "ZZ"))
+                }
+                if(target==world) original.forEachIndexed { i,c -> add(i.toLong(),c.name,c.country,c.group) }
+                else db.rawQuery("SELECT id,name,country,grp FROM ch WHERE bucket='world' ORDER BY id",null).use { cursor ->
+                    while(cursor.moveToNext()) add(cursor.getLong(0),cursor.getString(1),cursor.getString(2),cursor.getString(3))
+                }
+                CountryReview(target,original,rows)
+            }
+            runOnUiThread {
+                if(!isDestroyed && !isFinishing) {
+                    progress.dismiss()
+                    val review=result.getOrNull()
+                    if(review==null || review.rows.isEmpty()) { busy=false; toast(if(review==null) "Liste okunamadı" else "İncelenecek kanal bulunamadı") }
+                    else showCountryReview(review)
+                } else busy=false
+            }
+        }.start()
+    }
+    private fun showCountryReview(review:CountryReview) {
+        if(isDestroyed || isFinishing) { busy=false; return }
+        if(review.position>=review.rows.size) { finishCountryReview(review); return }
+        val row=review.rows[review.position]
+        fun advance(code:String?) {
+            if(code!=null && code in codes && code!=row.country) review.approved[row.key]=code
+            review.position++
+            showCountryReview(review)
+        }
+        val options=mutableListOf<String>()
+        if(row.suggestion in codes) options.add("Onayla: ${flag(row.suggestion)} ${countryName(row.suggestion)}")
+        options.add("Ülkeyi değiştir / seç")
+        options.add("Atla")
+        options.add("Onaylananları kaydet ve bitir")
+        val hasSuggestion=row.suggestion in codes
+        val currentLabel=if(row.country in codes) "${flag(row.country)} ${countryName(row.country)}" else "Ülkesi Belirtilmemiş"
+        val suggestedLabel=if(hasSuggestion) "${flag(row.suggestion)} ${countryName(row.suggestion)}" else "Öneri bulunamadı"
+        val dialog=AlertDialog.Builder(this).setTitle("${review.position+1}/${review.rows.size} • ${row.name}\nMevcut: $currentLabel\nÖneri: $suggestedLabel")
+            .setItems(options.toTypedArray()) { _,i ->
+                if(hasSuggestion && i==0) advance(row.suggestion)
+                else when(if(hasSuggestion) i-1 else i) {
+                    0 -> {
+                        val picker=AlertDialog.Builder(this).setTitle("Ülke seçin • ${row.name}")
+                            .setItems(reviewCountryCodes.map { "${flag(it)} ${countryName(it)}" }.toTypedArray()) { _,j -> advance(reviewCountryCodes[j]) }
+                            .setNegativeButton("Geri") { _,_ -> showCountryReview(review) }.create()
+                        picker.setOnCancelListener { showCountryReview(review) }
+                        picker.show()
+                    }
+                    1 -> advance(null)
+                    2 -> finishCountryReview(review)
+                }
+            }.setNegativeButton("İptal") { _,_ -> cancelCountryReview(review) }.create()
+        dialog.setOnCancelListener { cancelCountryReview(review) }
+        dialog.show()
+    }
+    private fun cancelCountryReview(review:CountryReview) {
+        if(review.approved.isEmpty()) { busy=false; return }
+        val d=AlertDialog.Builder(this).setTitle("Onaylı ülke bulma")
+            .setMessage("${review.approved.size} değişiklik henüz kaydedilmedi.")
+            .setPositiveButton("Kaydet") { _,_ -> finishCountryReview(review) }
+            .setNegativeButton("Vazgeç") { _,_ -> busy=false }
+            .setNeutralButton("Devam et") { _,_ -> showCountryReview(review) }.create()
+        d.setOnCancelListener { showCountryReview(review) }
+        d.show()
+    }
+    private fun finishCountryReview(review:CountryReview) {
+        if(review.approved.isEmpty()) { busy=false; toast("Ülke bilgisi değiştirilmedi"); return }
+        val progress=importStatus("Onaylanan ülkeler kaydediliyor...")
+        val changes=review.approved.toMap()
+        Thread {
+            var updated:List<Channel>?=null
+            val ok=try {
+                if(review.target==world) {
+                    val next=review.original.mapIndexed { i,c -> changes[i.toLong()]?.let { c.copy(country=it) } ?: c }
+                    check(write("world_management_v1","channels",next))
+                    updated=next
+                } else {
+                    val database=db
+                    database.beginTransactionNonExclusive()
+                    try {
+                        database.compileStatement("UPDATE ch SET country=? WHERE bucket='world' AND id=? AND country=?").use { stmt ->
+                            for(row in review.rows) {
+                                val code=changes[row.key] ?: continue
+                                stmt.clearBindings(); stmt.bindString(1,code); stmt.bindLong(2,row.key); stmt.bindString(3,row.country)
+                                check(stmt.executeUpdateDelete()==1)
+                            }
+                        }
+                        database.setTransactionSuccessful()
+                    } finally { database.endTransaction() }
+                }
+                true
+            } catch(ex:Exception) { false }
+            runOnUiThread {
+                updated?.let { channels.clear(); channels.addAll(it); saved.clear(); saved.addAll(it) }
+                busy=false
+                if(!isDestroyed && !isFinishing) {
+                    progress.dismiss()
+                    if(category==review.target && screen==null && !homeVisible) render()
+                    toast(if(ok) "${changes.size} kanalın ülkesi güncellendi" else "Ülke kayıt işlemi başarısız")
+                }
+            }
+        }.start()
     }
     private data class CountryScanResult(val scanned:Int,val missing:Int,val changed:Int)
     private fun autoCountry(target:String) {
@@ -796,11 +968,22 @@ class MainActivity : Activity() {
         val countryFilter=if(section==trial && query.isBlank() && trialCountry!="ALL") trialCountry else null
         val groupFilter=when(section) { cinema,series,docs->movieGroup; sports->sportGroup; turkey->turkeyGroup; news->newsGroup; favorites->favoriteGroup; else->null }
         listWorker.queue.clear()
-        if(bucket==null) { ready(active()); return }
+        val memoryList=if(bucket==null) {
+            when(section) { world -> channels.toList(); iptv -> allIptv().toList(); else -> emptyList<Channel>() }
+        } else emptyList<Channel>()
+        val selectedCountry=country
+        val selectedGroup=group
         val loading=text("Kanal listesi hazırlanıyor…")
         r.addView(loading)
         listWorker.execute {
-            val result=runCatching { dbList(bucket,query,countryFilter,section==trial,groupFilter) }
+            val result=runCatching {
+                if(bucket!=null) dbList(bucket,query,countryFilter,section==trial,groupFilter).also { if(it.isNotEmpty()) it[0] }
+                else when(section) {
+                    world -> memoryList.filter { if(query.isBlank()) it.country==selectedCountry else it.name.contains(query,true) }
+                    iptv -> if(selectedGroup=="Tüm Kanallar" && query.isBlank()) memoryList else memoryList.filter { (selectedGroup=="Tüm Kanallar" || it.group==selectedGroup) && it.name.contains(query,true) }
+                    else -> emptyList<Channel>()
+                }
+            }
             runOnUiThread {
                 if(!isDestroyed && !isFinishing && request==listRequest && right===r && category==section) {
                     r.removeView(loading)
@@ -872,15 +1055,15 @@ class MainActivity : Activity() {
     }
     private fun loadPoster(img:ImageView,filmUrl:String) {
         val table=when(category) { series->"series_posters"; docs->"docs_posters"; else->"movie_posters" }
-        val u=db.rawQuery("SELECT image FROM $table WHERE url=?",arrayOf(filmUrl)).use { if(it.moveToFirst()) it.getString(0) else null }; img.tag=u
+        val token=Any(); img.tag=token
         img.setImageResource(android.R.drawable.ic_media_play)
-        if(u==null || !u.startsWith("https://")) return
-        posterCache.get(u)?.let { img.setImageBitmap(it); return }
         val target=java.lang.ref.WeakReference(img)
         posterPool.execute {
             try {
                 if(target.get()==null || Thread.currentThread().isInterrupted) return@execute
-                posterCache.get(u)?.let { cached -> runOnUiThread { target.get()?.let { view -> if(!isDestroyed && view.tag==u) view.setImageBitmap(cached) } }; return@execute }
+                val u=db.rawQuery("SELECT image FROM $table WHERE url=?",arrayOf(filmUrl)).use { if(it.moveToFirst()) it.getString(0) else null }
+                if(u==null || !u.startsWith("https://")) return@execute
+                posterCache.get(u)?.let { cached -> runOnUiThread { target.get()?.let { view -> if(!isDestroyed && view.tag===token) view.setImageBitmap(cached) } }; return@execute }
                 val req=okhttp3.Request.Builder().url(u).build()
                 playlistClient.newCall(req).execute().use poster@ { response ->
                     if(!response.isSuccessful) return@poster
@@ -896,7 +1079,7 @@ class MainActivity : Activity() {
                     var sample=1; while(opt.outWidth/sample>480 || opt.outHeight/sample>640) sample*=2
                     opt.inJustDecodeBounds=false; opt.inSampleSize=sample
                     val bmp=android.graphics.BitmapFactory.decodeByteArray(bytes,0,bytes.size,opt) ?: return@poster
-                    posterCache.put(u,bmp); runOnUiThread { target.get()?.let { view -> if(!isDestroyed && view.tag==u) view.setImageBitmap(bmp) } }
+                    posterCache.put(u,bmp); runOnUiThread { target.get()?.let { view -> if(!isDestroyed && view.tag===token) view.setImageBitmap(bmp) } }
                 }
             } catch(ex:Exception) { }
         }
@@ -1998,7 +2181,7 @@ class MainActivity : Activity() {
         persistFiles(files.filter { it.id!=f.id }+f)
     }
     private fun loadTrials() {
-        if(trialBusy) return; trialBusy=true; binding.contentDescription.text="${worldTrialCount()} kanal • Liste güncelleniyor..."
+        if(trialBusy) return; trialBusy=true; binding.contentDescription.text="Liste güncelleniyor..."
         Thread { try {
             val body=fetch("https://iptv-org.github.io/iptv/index.country.m3u").first; val result=mutableListOf<Channel>(); var name=""; var code:String?=null
             val aliases=mapOf("United States" to "US","United Kingdom" to "GB","South Korea" to "KR","Turkey" to "TR","Türkiye" to "TR","Czech Republic" to "CZ")
@@ -2116,7 +2299,7 @@ class MainActivity : Activity() {
             if(event.action==KeyEvent.ACTION_DOWN) when(event.keyCode) { KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT -> { side(); return true }; KeyEvent.KEYCODE_BACK -> { if(panel!=null) hideSide() else { closeVideo(); render(); if(homeVisible) { homeGrid?.requestFocus() ?: right?.requestFocus() } else binding.sectionContainer.getChildAt(categories.indexOf(category)+1)?.requestFocus() }; return true } }
         }; return super.dispatchKeyEvent(event)
     }
-    override fun onDestroy() { dismissStartup(); idleHandler.removeCallbacksAndMessages(null); dismissSaver(); listWorker.shutdownNow(); posterPool.shutdownNow(); posterCache.evictAll(); closeVideo(); super.onDestroy() }
+    override fun onDestroy() { dismissStartup(); idleHandler.removeCallbacksAndMessages(null); dismissSaver(); sectionWorker.shutdownNow(); listWorker.shutdownNow(); posterPool.shutdownNow(); posterCache.evictAll(); closeVideo(); super.onDestroy() }
 
     private val dbHelper by lazy {
         object: android.database.sqlite.SQLiteOpenHelper(this, "dilekci_trial_v2.db", null, 1) {
