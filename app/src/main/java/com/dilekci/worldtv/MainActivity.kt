@@ -397,7 +397,50 @@ class MainActivity : Activity() {
     private data class AiResult(val command:AiCommand,val items:List<Channel>,val file:java.io.File?,val scanned:Int,val failed:Int,val freshSources:Int=0,val discoveryWarnings:Int=0)
     private val aiGroups=listOf("yerel","ulusal","belgesel","film","dizi","çocuk","spor","haber")
     private val aiPrefs get()=getSharedPreferences("iptv_ai_search_v1",MODE_PRIVATE)
-    private var aiKey=""
+    private val pocketSecretAlias="dilekci.pocketpal.aes.v1"
+    private val pocketSecretPref="pocketpal_secret_v1"
+    private class PocketSecretUnavailable:java.io.IOException()
+    private fun pocketCryptoKey(create:Boolean):javax.crypto.SecretKey {
+        val store=java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val existing=store.getKey(pocketSecretAlias,null) as? javax.crypto.SecretKey
+        if(existing!=null) return existing
+        if(!create) throw PocketSecretUnavailable()
+        val generator=javax.crypto.KeyGenerator.getInstance("AES","AndroidKeyStore")
+        generator.init(android.security.keystore.KeyGenParameterSpec.Builder(pocketSecretAlias,
+            android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256).setRandomizedEncryptionRequired(true).build())
+        return generator.generateKey()
+    }
+    private fun pocketEncrypt(endpoint:String,secret:String):String {
+        val cipher=javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(javax.crypto.Cipher.ENCRYPT_MODE,pocketCryptoKey(true))
+        cipher.updateAAD(endpoint.toByteArray(Charsets.UTF_8))
+        val ciphertext=cipher.doFinal(secret.toByteArray(Charsets.UTF_8))
+        val iv=android.util.Base64.encodeToString(cipher.iv,android.util.Base64.NO_WRAP)
+        return iv+":"+android.util.Base64.encodeToString(ciphertext,android.util.Base64.NO_WRAP)
+    }
+    private fun pocketReadSecret(endpoint:String):String {
+        val encoded=aiPrefs.getString(pocketSecretPref,null) ?: return ""
+        if(aiPrefs.getString("endpoint",null)!=endpoint) throw PocketSecretUnavailable()
+        return try {
+            val parts=encoded.split(':',limit=2)
+            if(parts.size!=2) throw PocketSecretUnavailable()
+            val iv=android.util.Base64.decode(parts[0],android.util.Base64.NO_WRAP)
+            val bytes=android.util.Base64.decode(parts[1],android.util.Base64.NO_WRAP)
+            val cipher=javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(javax.crypto.Cipher.DECRYPT_MODE,pocketCryptoKey(false),javax.crypto.spec.GCMParameterSpec(128,iv))
+            cipher.updateAAD(endpoint.toByteArray(Charsets.UTF_8))
+            String(cipher.doFinal(bytes),Charsets.UTF_8)
+        } catch(e:Exception) { throw PocketSecretUnavailable() }
+    }
+    private fun pocketSaveConnection(endpoint:String,secret:String):Boolean {
+        val editor=aiPrefs.edit().putString("endpoint",endpoint)
+        if(secret.isNotEmpty()) editor.putString(pocketSecretPref,pocketEncrypt(endpoint,secret))
+        else if(aiPrefs.contains(pocketSecretPref) && aiPrefs.getString("endpoint",null)!=endpoint) return false
+        return editor.commit()
+    }
     private var aiBusy=false
     private var aiResult:AiResult?=null
     private var aiExportFile:java.io.File?=null
@@ -417,20 +460,36 @@ class MainActivity : Activity() {
         } catch(e:Exception) { null }
     }
     private fun aiSettings() {
+        if(aiBusy) { toast("AI işlemi devam ediyor"); return }
         val box=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(16),0,dp(16),0) }
+        val hasSecret=aiPrefs.contains(pocketSecretPref)
         val address=input("http://192.168.x.x:8080").apply { setText(aiPrefs.getString("endpoint","")) }
-        val secret=input("PocketPal API anahtarı (varsa)").apply {
+        val secret=input(if(hasSecret) "Anahtar kayıtlı • değiştirmek için gir" else "PocketPal API anahtarı (varsa)").apply {
             inputType=android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setText(aiKey)
         }
         box.addView(address); box.addView(secret)
-        AlertDialog.Builder(this).setTitle("PocketPal AI • Yerel bağlantı")
-            .setView(box).setMessage("Tablet ve TV aynı güvenilir ağda olmalı. Anahtar yalnızca bu oturumda tutulur.")
+        val dialog=AlertDialog.Builder(this).setTitle("PocketPal AI • Kalıcı bağlantı")
+            .setView(box).setMessage("Adres ve şifreli API anahtarı bu cihazda saklanır. Aynı adres için anahtar alanını boş bırakırsanız mevcut anahtar korunur. Güvenilir yerel ağ kullanın.")
             .setPositiveButton("Kaydet") { _,_ ->
                 val endpoint=aiEndpoint(address.text.toString())
-                if(endpoint==null) toast("Yerel sunucu adresini kontrol edin")
-                else { aiPrefs.edit().putString("endpoint",endpoint).apply(); aiKey=secret.text.toString().trim(); toast("AI bağlantısı kaydedildi") }
-            }.setNegativeButton("İptal",null).show()
+                val entered=secret.text.toString().trim()
+                if(endpoint==null) { toast("Yerel sunucu adresini kontrol edin"); return@setPositiveButton }
+                if(entered.isEmpty() && hasSecret && aiPrefs.getString("endpoint",null)!=endpoint) { toast("Adres değişti; anahtarı yeniden girin veya önce kayıtlı anahtarı silin"); return@setPositiveButton }
+                aiBusy=true
+                Thread {
+                    val ok=runCatching { pocketSaveConnection(endpoint,entered) }.getOrDefault(false)
+                    runOnUiThread {
+                        aiBusy=false
+                        if(!isDestroyed && !isFinishing) toast(if(ok) "PocketPal bağlantısı kalıcı olarak kaydedildi" else "Bağlantı kaydedilemedi; eski ayarlar korundu")
+                    }
+                }.start()
+            }.setNegativeButton("İptal",null)
+        if(hasSecret) dialog.setNeutralButton("Anahtarı sil") { _,_ ->
+            AlertDialog.Builder(this).setMessage("Yalnızca kayıtlı PocketPal API anahtarı kaldırılsın mı? Sunucu adresi ve kanallar korunur.")
+                .setPositiveButton("Sil") { _,_ -> aiPrefs.edit().remove(pocketSecretPref).apply(); toast("Kayıtlı anahtar kaldırıldı") }
+                .setNegativeButton("İptal",null).show()
+        }
+        dialog.show()
     }
     private fun aiSources():List<AiSource> {
         return runCatching {
@@ -652,16 +711,16 @@ class MainActivity : Activity() {
             .setPositiveButton("Komutu yorumla") { _,_ ->
                 val command=e.text.toString().trim()
                 if(command.isEmpty() || command.length>500) { toast("Kısa bir ülke ve kategori komutu yazın"); return@setPositiveButton }
-                aiBusy=true; val key=aiKey
+                aiBusy=true
                 val progress=importStatus("PocketPal komutu yorumluyor…")
                 Thread {
-                    val result=runCatching { aiInterpret(endpoint,key,command) }
+                    val result=runCatching { aiInterpret(endpoint,pocketReadSecret(endpoint),command) }
                     runOnUiThread {
                         aiBusy=false
                         if(!isDestroyed && !isFinishing) {
                             progress.dismiss()
                             val parsed=result.getOrNull()
-                            if(parsed==null) toast("AI komutu anlaşılamadı veya bağlantı kurulamadı")
+                            if(parsed==null) toast(if(result.exceptionOrNull() is PocketSecretUnavailable) "Kayıtlı anahtar okunamadı; PocketPal bağlantısından yeniden girin" else "AI komutu anlaşılamadı veya bağlantı kurulamadı")
                             else if(category==iptvTrial && screen==null) AlertDialog.Builder(this)
                                 .setTitle("Arama onayı").setMessage("${flag(parsed.country)} ${countryName(parsed.country)}\n${parsed.groups.joinToString(", ")}")
                                 .setPositiveButton("İzinli kaynaklarda ara") { _,_ -> aiSearch(parsed) }
