@@ -394,7 +394,7 @@ class MainActivity : Activity() {
     // Independent IPTV Deneme search; existing import and permanent storage are unchanged.
     private data class AiSource(val country:String,val url:String)
     private data class AiCommand(val country:String,val groups:Set<String>)
-    private data class AiResult(val command:AiCommand,val items:List<Channel>,val file:java.io.File?,val scanned:Int,val failed:Int,val freshSources:Int=0,val discoveryWarnings:Int=0)
+    private data class AiResult(val command:AiCommand,val items:List<Channel>,val file:java.io.File?,val scanned:Int,val failed:Int,val freshSources:Int=0,val discoveryWarnings:Int=0,val downloadsSaved:Int=0,val downloadsFailed:Int=0)
     private val aiGroups=listOf("yerel","ulusal","belgesel","film","dizi","çocuk","spor","haber")
     private val aiPrefs get()=getSharedPreferences("iptv_ai_search_v1",MODE_PRIVATE)
     private val pocketSecretAlias="dilekci.pocketpal.aes.v1"
@@ -802,6 +802,39 @@ class MainActivity : Activity() {
             }
         }.start()
     }
+    private fun writeAiM3u(writer:java.io.Writer,items:List<Channel>) {
+        fun safe(v:String)=v.replace('\r',' ').replace('\n',' ').replace('"',' ')
+        writer.write("#EXTM3U\n")
+        items.forEach { c ->
+            writer.write("#EXTINF:-1 tvg-country=\"${c.country}\" group-title=\"${safe(c.group)}\",${safe(c.name)}\n")
+            writer.write(c.url); writer.write("\n")
+        }
+    }
+    // Android 10+ public Downloads: publish only a fully written new file.
+    private fun saveAiDownload(name:String,items:List<Channel>):Boolean {
+        if(android.os.Build.VERSION.SDK_INT<29 || items.isEmpty()) return false
+        val resolver=applicationContext.contentResolver
+        var created:android.net.Uri?=null
+        return try {
+            val values=android.content.ContentValues().apply {
+                put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,name)
+                put(android.provider.MediaStore.MediaColumns.MIME_TYPE,android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension("m3u") ?: "audio/x-mpegurl")
+                put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,android.os.Environment.DIRECTORY_DOWNLOADS+"/Dilekci_AI/")
+                put(android.provider.MediaStore.MediaColumns.IS_PENDING,1)
+            }
+            val collection=android.provider.MediaStore.Downloads.getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val uri=resolver.insert(collection,values) ?: error("İndirilenler dosyası oluşturulamadı")
+            created=uri
+            resolver.openOutputStream(uri,"w")?.bufferedWriter(Charsets.UTF_8)?.use { writeAiM3u(it,items) }
+                ?: error("İndirilenler dosyası açılamadı")
+            val finished=android.content.ContentValues().apply { put(android.provider.MediaStore.MediaColumns.IS_PENDING,0) }
+            check(resolver.update(uri,finished,null,null)==1)
+            true
+        } catch(e:Exception) {
+            created?.let { uri -> runCatching { resolver.delete(uri,null,null) } }
+            false
+        }
+    }
     private fun aiScanSources(command:AiCommand,builtIn:AiSource,sources:List<AiSource>,warnings:Int) {
         if(aiBusy) return
         aiBusy=true
@@ -810,6 +843,9 @@ class MainActivity : Activity() {
             runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
             val result=runCatching {
                 val found=LinkedHashMap<String,Channel>(); var scanned=0; var failed=0; var fresh=0
+                var downloadsSaved=0; var downloadsFailed=0; var sourceIndex=0
+                val runStamp=System.currentTimeMillis().toString()+"_"+java.util.UUID.randomUUID().toString().substring(0,8)
+                val prefix="Dilekci_AI_${command.country}_$runStamp"
                 val history=aiSourceHistory()
                 val ordered=sources.distinctBy { it.url }.sortedBy { history[aiSourceHash(it.url)] ?: 0L }.take(12)
                 for(src in ordered) {
@@ -817,7 +853,13 @@ class MainActivity : Activity() {
                     try {
                         val request=okhttp3.Request.Builder().url(src.url).get().build()
                         val data=sourceClient.newCall(request).execute().use { aiReadBody(it,8*1024*1024) }
-                        aiParseSource(data,src,command,src.url==builtIn.url).forEach { if(found.size<5000) found.putIfAbsent(it.url,it) }
+                        val matched=aiParseSource(data,src,command,src.url==builtIn.url).distinctBy { it.url }
+                        matched.forEach { if(found.size<5000) found.putIfAbsent(it.url,it) }
+                        if(matched.isNotEmpty()) {
+                            sourceIndex++
+                            if(saveAiDownload("${prefix}_Kaynak_${sourceIndex.toString().padStart(2,'0')}.m3u",matched)) downloadsSaved++
+                            else downloadsFailed++
+                        }
                         val hash=aiSourceHash(src.url)
                         if(!history.containsKey(hash)) fresh++
                         scanned++
@@ -828,15 +870,16 @@ class MainActivity : Activity() {
                 val items=found.values.toList()
                 val file=if(items.isEmpty()) null else {
                     val dir=java.io.File(filesDir,"ai_search").apply { mkdirs() }
-                    val path=java.io.File(dir,"Dilekci_AI_${command.country}_${System.currentTimeMillis()}.m3u")
-                    path.bufferedWriter(Charsets.UTF_8).use { w ->
-                        w.appendLine("#EXTM3U")
-                        fun safe(v:String)=v.replace('\r',' ').replace('\n',' ').replace('"',' ')
-                        items.forEach { c -> w.appendLine("#EXTINF:-1 tvg-country=\"${c.country}\" group-title=\"${safe(c.group)}\",${safe(c.name)}"); w.appendLine(c.url) }
+                    val path=java.io.File(dir,"${prefix}_BIRLESTIRILMIS.m3u")
+                    path.bufferedWriter(Charsets.UTF_8).use { writeAiM3u(it,items) }
+                    // For one matching source the public source file already contains this list.
+                    // For multiple sources also publish the deduplicated combined result.
+                    if(sourceIndex>1 || downloadsSaved==0) {
+                        if(saveAiDownload(path.name,items)) downloadsSaved++ else downloadsFailed++
                     }
                     path
                 }
-                AiResult(command,items,file,scanned,failed,fresh,warnings)
+                AiResult(command,items,file,scanned,failed,fresh,warnings,downloadsSaved,downloadsFailed)
             }
             runOnUiThread {
                 aiBusy=false
@@ -853,8 +896,14 @@ class MainActivity : Activity() {
         val result=aiResult ?: run { toast("Henüz arama sonucu yok"); return }
         val counts=result.items.groupingBy { it.group }.eachCount()
         val details=aiGroups.joinToString("\n") { "$it: ${counts[it] ?: 0}" }
+        val downloadStatus=when {
+            result.items.isEmpty() -> "Eşleşen kanal bulunmadığı için dosya oluşturulmadı."
+            result.downloadsSaved>0 -> "${result.downloadsSaved} M3U dosyası otomatik kaydedildi: İndirilenler/Dilekci_AI" +
+                if(result.downloadsFailed>0) " • ${result.downloadsFailed} kayıt başarısız; birleşik dosyayı dışa aktarabilirsiniz." else ""
+            else -> "Otomatik indirme kullanılamadı; M3U dosyasını dışa aktar seçeneğiyle kaydedebilirsiniz."
+        }
         val b=AlertDialog.Builder(this).setTitle("AI • ${countryName(result.command.country)}")
-            .setMessage("${result.items.size} benzersiz aday kanal\n${result.scanned} kaynak okundu • ${result.failed} okunamadı\n${result.freshSources} ilk kez taranan kaynak • ${result.discoveryWarnings} keşif hatası\n$details\nYayınların çalışması ve izin durumu ayrıca kontrol edilmelidir.")
+            .setMessage("${result.items.size} benzersiz aday kanal\n${result.scanned} kaynak okundu • ${result.failed} okunamadı\n${result.freshSources} ilk kez taranan kaynak • ${result.discoveryWarnings} keşif hatası\n$downloadStatus\n$details\nYayınların çalışması ve izin durumu ayrıca kontrol edilmelidir.")
             .setNegativeButton("Kapat",null)
         if(result.file!=null) b.setPositiveButton("IPTV Deneme'ye ekle") { _,_ -> aiImportResult(result) }
             .setNeutralButton("M3U dosyasını dışa aktar") { _,_ ->
