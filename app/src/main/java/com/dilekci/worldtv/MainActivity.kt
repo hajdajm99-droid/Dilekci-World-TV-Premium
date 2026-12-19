@@ -923,6 +923,37 @@ class MainActivity : Activity() {
         "cbc news","cbc news explore","abc news","abc news australia","oe24 tv","rai news 24",
         "canal 24 horas","24h","rtp notícias","tvr info","ert news","dd news","cna","channel newsasia",
         "24 horas","npo nieuws","vrt nws","sabc news","bernama tv")
+    // Public live-channel names verified against broadcaster websites.
+    // This is a candidate allowlist, not a grant of IPTV redistribution rights.
+    // Keep it separate from the original World TV name table.
+    private val aiPublicCategoryNames by lazy {
+        mapOf(
+            // trtcocuk.net.tr/canli-yayin; trtspor.com.tr/canli-yayin-izle; trtbelgesel.com.tr
+            "TR" to mapOf(
+                "TRT Çocuk" to "çocuk", "TRT Spor" to "spor", "TRT Spor Yıldız" to "spor",
+                "TRT Belgesel" to "belgesel"),
+            // zdf.de/live-tv; hilfe.ard.de (sender and regional livestreams)
+            "DE" to mapOf(
+                "Das Erste" to "ulusal", "ZDF" to "ulusal", "ZDFneo" to "ulusal", "3sat" to "ulusal",
+                "ZDFinfo" to "belgesel", "KiKA" to "çocuk",
+                "BR Fernsehen" to "yerel", "hr-fernsehen" to "yerel", "MDR Fernsehen" to "yerel",
+                "NDR Fernsehen" to "yerel", "Radio Bremen TV" to "yerel", "rbb Fernsehen" to "yerel",
+                "SR Fernsehen" to "yerel", "SWR Fernsehen" to "yerel", "WDR Fernsehen" to "yerel"),
+            // rtve.es/play/videos/directo/ (including dedicated Somos Cine and La Promesa)
+            "ES" to mapOf(
+                "La 1" to "ulusal", "La 2" to "ulusal", "Clan" to "çocuk", "Teledeporte" to "spor",
+                "RTVE Somos Cine" to "film", "Play Somos Cine" to "film", "Somos Cine" to "film",
+                "RTVE Play La Promesa" to "dizi", "Canal La Promesa" to "dizi"),
+            // pbs.org/parents/where-to-watch-pbs-kids; PBS Help
+            "US" to mapOf("PBS KIDS" to "çocuk", "PBS KIDS 24/7" to "çocuk")
+        ).mapValues { (_,names) -> names.mapKeys { (name,_) -> aiNormalize(name) } }
+    }
+    private fun aiPublicCategory(country:String,name:String):String? {
+        // Remove only known picture-quality suffixes. Match the full remaining name;
+        // never match arbitrary substrings or use guessed channel names.
+        val clean=aiNormalize(name).replace(Regex("\\s+(?:hd|fhd|uhd|4k|sd)$"),"").trim()
+        return aiPublicCategoryNames[country]?.get(clean)
+    }
     private fun aiParseSource(text:String,source:AiSource,command:AiCommand,builtIn:Boolean):List<Channel> {
         val root=URL(source.url)
         val out=ArrayList<Channel>()
@@ -943,16 +974,22 @@ class MainActivity : Activity() {
             } else if(line.isNotBlank() && !line.startsWith("#")) {
                 val cleanName=name.replace(Regex("\\s*\\(\\d+p\\)\\s*$"),"").trim()
                 var category=aiCategory(group)
-                if(builtIn && cleanName.lowercase(Locale.ROOT) in permitted &&
+                val originalNameAllowed=cleanName.lowercase(Locale.ROOT) in permitted
+                val publicCategory=if(builtIn) aiPublicCategory(command.country,cleanName) else null
+                if(publicCategory!=null) category=publicCategory
+                if(builtIn && originalNameAllowed &&
                     cleanName.lowercase(Locale.ROOT) in aiKnownNewsNames &&
                     (category==null || category=="ulusal")) category="haber"
-                if(builtIn && category==null && cleanName.lowercase(Locale.ROOT) in permitted) {
+                if(builtIn && category==null && originalNameAllowed) {
                     category=aiCategory(cleanName) ?: when { cleanName.contains("NASA",true) -> "belgesel"; cleanName.lowercase(Locale.ROOT) in setOf("canal once","canal 22","tv brasil","tv cultura","w24","tvr international","ert world","rai news 24") -> if(cleanName.contains("news",true)) "haber" else "ulusal"; else -> null }
                 }
                 if(!blocked && name.isNotBlank() && country==command.country && category!=null && category in command.groups &&
-                    (!builtIn || cleanName.lowercase(Locale.ROOT) in permitted)) {
+                    (!builtIn || originalNameAllowed || publicCategory!=null)) {
                     val u=runCatching { URL(root,line) }.getOrNull()
-                    if(u!=null && u.protocol=="https" && u.userInfo==null && u.host.isNotBlank())
+                    // Newly added candidate names must point to a direct manifest,
+                    // not a web player, login page, or an invented stream URL.
+                    if(u!=null && u.protocol=="https" && u.userInfo==null && u.host.isNotBlank() &&
+                        (publicCategory==null || originalNameAllowed || u.path.endsWith(".m3u8",true) || u.path.endsWith(".mpd",true)))
                         out.add(Channel(cleanName,u.toString(),country,u.path.endsWith(".m3u8",true),category))
                 }
                 name=""; group=""; country="ZZ"; blocked=false
