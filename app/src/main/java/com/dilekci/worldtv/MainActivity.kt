@@ -681,25 +681,67 @@ class MainActivity : Activity() {
             out.toString()
         }
     }
+    // Only the local PocketPal connection uses these timeouts; existing playlist clients are unchanged.
+    private val pocketClient by lazy { aiClient.newBuilder()
+        .connectTimeout(10,java.util.concurrent.TimeUnit.SECONDS)
+        .readTimeout(120,java.util.concurrent.TimeUnit.SECONDS)
+        .callTimeout(130,java.util.concurrent.TimeUnit.SECONDS).build() }
+    private class PocketModelMissing:java.io.IOException()
+    private class PocketReplyInvalid:java.io.IOException()
+    private fun pocketRequest(url:String,key:String):okhttp3.Request.Builder {
+        val builder=okhttp3.Request.Builder().url(url)
+        if(key.isNotEmpty()) builder.header("Authorization","Bearer $key")
+        return builder
+    }
+    private fun pocketModel(endpoint:String,key:String):String? {
+        val url=endpoint.removeSuffix("/chat/completions")+"/models"
+        return pocketClient.newCall(pocketRequest(url,key).get().build()).execute().use { response ->
+            // Older compatible servers may not expose the optional model listing.
+            if(response.code==404 || response.code==405) return@use null
+            val body=aiReadBody(response,256*1024)
+            val data=try { JSONObject(body).getJSONArray("data") } catch(e:org.json.JSONException) { throw PocketReplyInvalid() }
+            (0 until data.length()).mapNotNull { data.optJSONObject(it)?.optString("id")?.takeIf { id -> id.isNotBlank() } }
+                .firstOrNull() ?: throw PocketModelMissing()
+        }
+    }
+    private fun pocketErrorMessage(error:Throwable?):String = when(error) {
+        is PocketSecretUnavailable -> "Kayıtlı API anahtarı okunamadı. PocketPal bağlantı ayarından yeniden girin."
+        is PocketModelMissing -> "Sunucuya ulaşıldı ancak kullanılabilir model bulunamadı. Tablette Qwen modelini etkinleştirin."
+        is PocketReplyInvalid, is org.json.JSONException -> "Sunucu yanıt verdi ancak ülke ve kategori bilgileri okunamadı. Kısa bir komut deneyin: Almanya haber."
+        is HttpFailure -> when(error.status) {
+            401,403 -> "Sunucu API anahtarını kabul etmedi (HTTP ${error.status}). PocketPal anahtarını kontrol edin."
+            400,422 -> "Sunucu isteği kabul etmedi (HTTP ${error.status}). Model veya istek biçimi kontrol edilmeli."
+            404 -> "PocketPal API adresi bulunamadı (HTTP 404). Sunucu adresini kontrol edin."
+            429 -> "Sunucu meşgul (HTTP 429). Diğer AI işlemi bitince tekrar deneyin."
+            503 -> "PocketPal hazır değil (HTTP 503). Modelin yüklü olduğunu kontrol edin."
+            else -> "PocketPal sunucu hatası: HTTP ${error.status}."
+        }
+        is java.net.SocketTimeoutException -> "PocketPal zamanında yanıt vermedi. Tablet modeli veya diğer AI işlemleri meşgul olabilir."
+        is java.net.ConnectException, is java.net.NoRouteToHostException, is java.net.UnknownHostException -> "Mi Box, PocketPal sunucusuna ulaşamadı. IP adresini, Wi-Fi bağlantısını ve sunucuyu kontrol edin."
+        is javax.net.ssl.SSLException -> "PocketPal güvenli bağlantısı doğrulanamadı."
+        is ListLimit -> "PocketPal yanıtı izin verilen boyutu aştı."
+        is java.io.IOException -> "PocketPal ile iletişim kesildi. Modelin ve sunucunun açık olduğunu kontrol edin."
+        else -> "PocketPal isteği işlenemedi. Bağlantı ayarlarını ve modeli kontrol edin."
+    }
     private fun aiInterpret(endpoint:String,key:String,command:String):AiCommand {
         val messages=JSONArray()
             .put(JSONObject().put("role","system").put("content","Interpret Turkish TV search requests only. Return JSON only: {\"country\":\"TR\",\"categories\":[\"haber\"]}. Country is one ISO 3166-1 alpha-2 code. If unspecified use ZZ. Categories must be selected from yerel, ulusal, belgesel, film, dizi, çocuk, spor, haber. If no category or all requested use all eight. Never return addresses or URLs."))
             .put(JSONObject().put("role","user").put("content",command))
+        val model=pocketModel(endpoint,key)
         val payload=JSONObject().put("messages",messages).put("temperature",0).put("max_tokens",256).put("stream",false)
-            .put("chat_template_kwargs",JSONObject().put("enable_thinking",false))
+        if(model!=null) payload.put("model",model)
         val media="application/json; charset=utf-8".toMediaType()
-        val builder=okhttp3.Request.Builder().url(endpoint).post(payload.toString().toRequestBody(media))
-        if(key.isNotEmpty()) builder.header("Authorization","Bearer $key")
-        val raw=aiClient.newCall(builder.build()).execute().use { aiReadBody(it,256*1024) }
+        val builder=pocketRequest(endpoint,key).post(payload.toString().toRequestBody(media))
+        val raw=pocketClient.newCall(builder.build()).execute().use { aiReadBody(it,256*1024) }
         val content=JSONObject(raw).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
         val from=content.indexOf('{'); val until=content.lastIndexOf('}')
-        if(from<0 || until<=from) error("AI yanıtı JSON değil")
+        if(from<0 || until<=from) throw PocketReplyInvalid()
         val parsed=JSONObject(content.substring(from,until+1))
         val country=parsed.getString("country").trim().uppercase(Locale.ROOT)
-        if(country !in codes) error("Ülke tanınmadı")
+        if(country !in codes) throw PocketReplyInvalid()
         val arr=parsed.getJSONArray("categories")
         val groups=if((0 until arr.length()).any { aiNormalize(arr.optString(it)) in setOf("all","tum","hepsi") }) aiGroups.toSet() else (0 until arr.length()).mapNotNull { aiCategory(arr.optString(it)) }.toSet()
-        if(groups.isEmpty()) error("Kategori tanınmadı")
+        if(groups.isEmpty()) throw PocketReplyInvalid()
         return AiCommand(country,groups)
     }
     private fun aiCommandMenu() {
@@ -720,7 +762,8 @@ class MainActivity : Activity() {
                         if(!isDestroyed && !isFinishing) {
                             progress.dismiss()
                             val parsed=result.getOrNull()
-                            if(parsed==null) toast(if(result.exceptionOrNull() is PocketSecretUnavailable) "Kayıtlı anahtar okunamadı; PocketPal bağlantısından yeniden girin" else "AI komutu anlaşılamadı veya bağlantı kurulamadı")
+                            if(parsed==null) AlertDialog.Builder(this).setTitle("PocketPal bağlantı ve yanıt kontrolü")
+                                .setMessage(pocketErrorMessage(result.exceptionOrNull())).setPositiveButton("Tamam",null).show()
                             else if(category==iptvTrial && screen==null) AlertDialog.Builder(this)
                                 .setTitle("Arama onayı").setMessage("${flag(parsed.country)} ${countryName(parsed.country)}\n${parsed.groups.joinToString(", ")}")
                                 .setPositiveButton("İzinli kaynaklarda ara") { _,_ -> aiSearch(parsed) }
