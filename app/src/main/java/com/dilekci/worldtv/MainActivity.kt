@@ -397,7 +397,7 @@ class MainActivity : Activity() {
     private data class AiScanJob(val command:AiCommand,val source:AiSource,val builtIn:Boolean)
     private fun aiScopeName(country:String)=if(country=="ALL") "Dünya geneli" else countryName(country)
     private fun aiScopeLabel(country:String)=if(country=="ALL") "🌍 Dünya geneli" else "${flag(country)} ${countryName(country)} ($country)"
-    private data class AiResult(val command:AiCommand,val items:List<Channel>,val file:java.io.File?,val scanned:Int,val failed:Int,val freshSources:Int=0,val discoveryWarnings:Int=0,val downloadsSaved:Int=0,val downloadsFailed:Int=0,val newChannels:Int=0,val countries:List<String> = emptyList(),val sourceDomains:Int=0)
+    private data class AiResult(val command:AiCommand,val items:List<Channel>,val file:java.io.File?,val scanned:Int,val failed:Int,val freshSources:Int=0,val discoveryWarnings:Int=0,val downloadsSaved:Int=0,val downloadsFailed:Int=0,val newChannels:Int=0,val countries:List<String> = emptyList(),val sourceDomains:Int=0,val readCatalogs:List<String> = emptyList())
     private val aiGroups=listOf("yerel","ulusal","belgesel","film","dizi","çocuk","spor","haber")
     private val aiPrefs get()=getSharedPreferences("iptv_ai_search_v1",MODE_PRIVATE)
     private val pocketSecretAlias="dilekci.pocketpal.aes.v1"
@@ -853,8 +853,9 @@ class MainActivity : Activity() {
         val groups=aiGroups.filter { it in command.groups }
         AlertDialog.Builder(this).setTitle("Arama onayı")
             .setMessage(aiScopeLabel(command.country)+"\n"+groups.joinToString(", ")+
-                if(command.country=="ALL") "\nHer aramada sıradaki 5 ülke taranır. Tüm ülkeler için aramayı tekrarlayabilirsiniz." else "")
-            .setPositiveButton("İzinli kaynaklarda ara") { _,_ -> aiSearch(command) }
+                (if(command.country=="ALL") "\nHer aramada sıradaki 5 ülke taranır. Tüm ülkeler için aramayı tekrarlayabilirsiniz." else "")+
+                "\n10 katalog tanımlı; ülkeye uygun olanlar taranır. Yayın izinleri ayrıca doğrulanmalıdır.")
+            .setPositiveButton("Kaynaklarda ara") { _,_ -> aiSearch(command) }
             .setNeutralButton("Düzenle") { _,_ ->
                 val collator=Collator.getInstance(tr)
                 val countries=listOf("ALL")+codes.sortedWith { a,b -> collator.compare(countryName(a),countryName(b)) }
@@ -882,6 +883,46 @@ class MainActivity : Activity() {
             else { dialog.dismiss(); aiConfirmCommand(command.copy(groups=groups)) }
         }
     }
+    // Discovery indexes are not proof of permission. All built-in indexes share
+    // the same exact broadcaster-name, country, category and HTTPS checks.
+    private fun aiBuiltInSources(country:String):List<AiSource> {
+        val cc=country.lowercase(Locale.ROOT)
+        val sources=mutableListOf(
+            AiSource(country,"https://iptv-org.github.io/iptv/countries/$cc.m3u"),
+            AiSource(country,"https://cdn.jsdelivr.net/gh/streamline-iptv/iptv-playlists@dist/countries/$cc.m3u"),
+            AiSource("ALL","https://broadcastatlas.com/official.m3u"),
+            AiSource("ALL","https://teleonline.github.io/listas/tv.m3u8"),
+            AiSource("ALL","https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8"),
+            AiSource(country,"https://nexonic-technologies.github.io/nexonic-iptv/playlists/countries/$cc.m3u"),
+            AiSource("ALL","https://raw.githubusercontent.com/freecasthub/public-iptv/main/playlist.m3u")
+        )
+        // Regional indexes are used only for relevant countries.
+        if(country=="ES") sources.add(AiSource("ALL","https://www.tdtchannels.com/lists/tv.m3u"))
+        if(country in setOf("DE","AT","CH")) sources.add(AiSource("ALL","https://raw.githubusercontent.com/jnk22/kodinerds-iptv/master/iptv/kodi/kodi_tv_main.m3u"))
+        if(country=="BR") sources.add(AiSource(country,"https://raw.githubusercontent.com/iptv-com/iptv/main/lists/brazil.m3u"))
+        return sources
+    }
+    private fun aiBuiltInCatalogName(url:String):String?=when {
+        url.startsWith("https://iptv-org.github.io/iptv/countries/") -> "IPTV-ORG"
+        url.startsWith("https://cdn.jsdelivr.net/gh/streamline-iptv/iptv-playlists@dist/countries/") -> "Doubo"
+        url=="https://broadcastatlas.com/official.m3u" -> "Broadcast Atlas"
+        url=="https://teleonline.github.io/listas/tv.m3u8" -> "Teleonline"
+        url=="https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8" -> "Free-TV"
+        url.startsWith("https://nexonic-technologies.github.io/nexonic-iptv/playlists/countries/") -> "Nexonic IPTV"
+        url=="https://raw.githubusercontent.com/freecasthub/public-iptv/main/playlist.m3u" -> "FreecastHub"
+        url=="https://www.tdtchannels.com/lists/tv.m3u" -> "TDTChannels"
+        url=="https://raw.githubusercontent.com/jnk22/kodinerds-iptv/master/iptv/kodi/kodi_tv_main.m3u" -> "Kodinerds"
+        url=="https://raw.githubusercontent.com/iptv-com/iptv/main/lists/brazil.m3u" -> "IPTV-COM"
+        else -> null
+    }
+    // Exact names already in the permitted-name table only; no new names
+    // are authorized by this category fallback.
+    private val aiKnownNewsNames=setOf("trt haber","trt world","dw english","dw deutsch","dw español","tagesschau24",
+        "france 24 english","france 24 french","france 24 arabic","france 24 spanish","franceinfo",
+        "sky news","bbc news","cbs news","cbs news 24/7","abc news live","nbc news now","pbs newshour",
+        "cbc news","cbc news explore","abc news","abc news australia","oe24 tv","rai news 24",
+        "canal 24 horas","24h","rtp notícias","tvr info","ert news","dd news","cna","channel newsasia",
+        "24 horas","npo nieuws","vrt nws","sabc news","bernama tv")
     private fun aiParseSource(text:String,source:AiSource,command:AiCommand,builtIn:Boolean):List<Channel> {
         val root=URL(source.url)
         val out=ArrayList<Channel>()
@@ -902,8 +943,8 @@ class MainActivity : Activity() {
             } else if(line.isNotBlank() && !line.startsWith("#")) {
                 val cleanName=name.replace(Regex("\\s*\\(\\d+p\\)\\s*$"),"").trim()
                 var category=aiCategory(group)
-                if(builtIn && cleanName.lowercase(Locale.ROOT) in permitted && command.country=="DE" &&
-                    cleanName.lowercase(Locale.ROOT) in setOf("dw english","dw deutsch","dw español","tagesschau24") &&
+                if(builtIn && cleanName.lowercase(Locale.ROOT) in permitted &&
+                    cleanName.lowercase(Locale.ROOT) in aiKnownNewsNames &&
                     (category==null || category=="ulusal")) category="haber"
                 if(builtIn && category==null && cleanName.lowercase(Locale.ROOT) in permitted) {
                     category=aiCategory(cleanName) ?: when { cleanName.contains("NASA",true) -> "belgesel"; cleanName.lowercase(Locale.ROOT) in setOf("canal once","canal 22","tv brasil","tv cultura","w24","tvr international","ert world","rai news 24") -> if(cleanName.contains("news",true)) "haber" else "ulusal"; else -> null }
@@ -943,7 +984,7 @@ class MainActivity : Activity() {
             var warnings=0
             for(cc in countries) {
                 val local=command.copy(country=cc)
-                val builtIn=AiSource(cc,"https://iptv-org.github.io/iptv/countries/${cc.lowercase(Locale.ROOT)}.m3u")
+                val builtIns=aiBuiltInSources(cc)
                 val direct=configured.filter { it.country==cc || it.country=="ALL" }
                 runOnUiThread { if(!isDestroyed && !isFinishing && progress.isShowing) progress.setMessage("Kaynak keşfi • ${countryName(cc)}") }
                 val catalogPageKey="catalog_page_$cc"
@@ -956,15 +997,15 @@ class MainActivity : Activity() {
                 val (discovered,catalogErrors)=aiDiscoverCatalogs(local,rotating,domains)
                 if(global && jsonCatalogs.isNotEmpty()) aiPrefs.edit().putInt(catalogPageKey,(catalogPage+2)%1000000).apply()
                 warnings+=catalogErrors
-                val saved=(direct+discovered+listOf(builtIn)).distinctBy { it.url }
-                approved.addAll(saved.map { AiScanJob(local,it,it.url==builtIn.url) })
+                val saved=(builtIns+direct+discovered).distinctBy { it.url }
+                approved.addAll(saved.map { AiScanJob(local,it,aiBuiltInCatalogName(it.url)!=null) })
                 val pageKey="web_page_$cc"
                 val page=aiPrefs.getInt(pageKey,0).coerceIn(0,999999)
                 val web=runCatching { aiWebDiscover(local,key,domains,page,if(global) 1 else 8) }
                 if(key.isNotBlank() && domains.isNotEmpty()) aiPrefs.edit().putInt(pageKey,(page+1)%1000000).apply()
                 warnings+=web.getOrNull()?.second ?: 1
                 val savedUrls=saved.map { it.url }.toSet()
-                candidates.addAll(web.getOrNull()?.first.orEmpty().filter { it.url !in savedUrls }.map { AiScanJob(local,it,false) })
+                candidates.addAll(web.getOrNull()?.first.orEmpty().filter { it.url !in savedUrls }.map { AiScanJob(local,it,aiBuiltInCatalogName(it.url)!=null) })
             }
             val options=candidates.distinctBy { it.command.country to it.source.url }
                 .sortedBy { history[aiSourceHash(it.source.url)] ?: 0L }.take(30)
@@ -995,12 +1036,13 @@ class MainActivity : Activity() {
     }
     private fun aiOrderJobs(jobs:List<AiScanJob>,history:Map<String,Long>,countries:List<String>):List<AiScanJob> {
         val queues=jobs.distinctBy { it.command.country to it.source.url }.groupBy { it.command.country }
-            .mapValues { (_,items) -> java.util.ArrayDeque(items.sortedBy { history[aiSourceHash(it.source.url)] ?: 0L }) }
+            .mapValues { (_,items) -> java.util.ArrayDeque(items.sortedWith(compareBy<AiScanJob> { if(it.builtIn) 0 else 1 }.thenBy { history[aiSourceHash(it.source.url)] ?: 0L })) }
         val ordered=mutableListOf<AiScanJob>()
-        while(ordered.size<18) {
+        // 5 countries x up to 8 built-ins, plus room for configured sources.
+        while(ordered.size<45) {
             var moved=false
             for(cc in countries) {
-                if(ordered.size>=18) break
+                if(ordered.size>=45) break
                 val job=queues[cc]?.pollFirst() ?: continue
                 ordered.add(job); moved=true
             }
@@ -1057,31 +1099,42 @@ class MainActivity : Activity() {
                 val previous=downloaded.toHashSet()
                 val ordered=aiOrderJobs(jobs,history,countries)
                 val attempted=linkedSetOf<String>(); val readDomains=linkedSetOf<String>()
-                for(job in ordered) {
-                    val src=job.source
+                val readCatalogs=linkedSetOf<String>()
+                // Group identical URLs so each shared index is fetched once.
+                // Only the current response is kept in memory.
+                for((url,batch) in ordered.groupBy { it.source.url }) {
                     if(found.size>=5000) break
-                    attempted.add(job.command.country)
-                    runOnUiThread { if(!isDestroyed && !isFinishing && progress.isShowing) progress.setMessage("Kanal taraması • ${countryName(job.command.country)} • ${scanned+failed+1}/${ordered.size}") }
-                    try {
-                        val request=okhttp3.Request.Builder().url(src.url).get().build()
-                        val data=sourceClient.newCall(request).execute().use { aiReadBody(it,8*1024*1024) }
-                        val matched=aiParseSource(data,src,job.command,job.builtIn).distinctBy { it.url }
-                        matched.forEach { if(found.size<5000) found.putIfAbsent(it.url,it) }
-                        val freshItems=matched.filter { it.url in found && aiSourceHash(it.url) !in downloaded }
-                        if(freshItems.isNotEmpty()) {
-                            sourceIndex++
-                            if(saveAiDownload("${prefix}_${job.command.country}_Kaynak_${sourceIndex.toString().padStart(2,'0')}.m3u",freshItems)) {
-                                downloadsSaved++
-                                freshItems.forEach { downloaded.add(aiSourceHash(it.url)) }
-                                aiStoreDownloadedHistory(downloaded)
-                            } else downloadsFailed++
-                        }
-                        val hash=aiSourceHash(src.url)
-                        if(!history.containsKey(hash)) fresh++
-                        scanned++
-                        readDomains.add(URL(src.url).host.lowercase(Locale.ROOT))
-                    } catch(e:Exception) { failed++ }
-                    finally { history[aiSourceHash(src.url)]=System.currentTimeMillis() }
+                    runOnUiThread { if(!isDestroyed && !isFinishing && progress.isShowing) progress.setMessage("Kaynak okunuyor • ${scanned+failed+1}/${ordered.size}") }
+                    val payload=runCatching {
+                        val request=okhttp3.Request.Builder().url(url).get().build()
+                        sourceClient.newCall(request).execute().use { aiReadBody(it,8*1024*1024) }
+                    }
+                    for(job in batch) {
+                        val src=job.source
+                        if(found.size>=5000) break
+                        attempted.add(job.command.country)
+                        runOnUiThread { if(!isDestroyed && !isFinishing && progress.isShowing) progress.setMessage("Kanal taraması • ${countryName(job.command.country)} • ${scanned+failed+1}/${ordered.size}") }
+                        try {
+                            val data=payload.getOrThrow()
+                            val matched=aiParseSource(data,src,job.command,job.builtIn).distinctBy { it.url }
+                            matched.forEach { if(found.size<5000) found.putIfAbsent(it.url,it) }
+                            val freshItems=matched.filter { it.url in found && aiSourceHash(it.url) !in downloaded }
+                            if(freshItems.isNotEmpty()) {
+                                sourceIndex++
+                                if(saveAiDownload("${prefix}_${job.command.country}_Kaynak_${sourceIndex.toString().padStart(2,'0')}.m3u",freshItems)) {
+                                    downloadsSaved++
+                                    freshItems.forEach { downloaded.add(aiSourceHash(it.url)) }
+                                    aiStoreDownloadedHistory(downloaded)
+                                } else downloadsFailed++
+                            }
+                            val hash=aiSourceHash(src.url)
+                            if(!history.containsKey(hash)) fresh++
+                            scanned++
+                            readDomains.add(URL(src.url).host.lowercase(Locale.ROOT))
+                            aiBuiltInCatalogName(src.url)?.let { readCatalogs.add(it) }
+                        } catch(e:Exception) { failed++ }
+                        finally { history[aiSourceHash(src.url)]=System.currentTimeMillis() }
+                    }
                 }
                 aiSaveHistory(history)
                 val items=found.values.toList()
@@ -1110,7 +1163,7 @@ class MainActivity : Activity() {
                     if(advance>0) aiPrefs.edit().putInt(aiWorldCursorKey(command),(current+advance)%total).apply()
                 }
                 val newCount=items.count { aiSourceHash(it.url) !in previous }
-                AiResult(command,items,file,scanned,failed,fresh,warnings,downloadsSaved,downloadsFailed,newCount,attempted.toList(),readDomains.size)
+                AiResult(command,items,file,scanned,failed,fresh,warnings,downloadsSaved,downloadsFailed,newCount,attempted.toList(),readDomains.size,readCatalogs.toList())
             }
             runOnUiThread {
                 aiBusy=false
@@ -1135,9 +1188,9 @@ class MainActivity : Activity() {
             else -> "Otomatik indirme kullanılamadı; M3U dosyasını dışa aktar seçeneğiyle kaydedebilirsiniz."
         }
         val scope=if(result.command.country=="ALL") "Bu grup: "+result.countries.joinToString(", ") { countryName(it) }+"\nDünya geneli taramayı tekrar başlatarak sonraki gruba geçin.\n" else ""
-        val diversity=if(result.sourceDomains<=1) "Birden fazla bağımsız kaynak için izinli yayıncı katalogları veya web keşfi ayarları gerekir.\n" else ""
+        val diversity=if(result.readCatalogs.isEmpty()) "Yerleşik kataloglar okunamadı.\n" else "Okunan kataloglar (${result.readCatalogs.size}): ${result.readCatalogs.joinToString(", ")}\n"
         val b=AlertDialog.Builder(this).setTitle("AI • ${aiScopeName(result.command.country)}")
-            .setMessage("$scope${result.items.size} benzersiz aday kanal\n${result.newChannels} yeni • ${result.items.size-result.newChannels} önceki indirmelerde kayıtlı\n${result.scanned} kaynak okundu • ${result.failed} okunamadı\n${result.sourceDomains} farklı kaynak alanı\n$diversity${result.freshSources} ilk kez taranan kaynak • ${result.discoveryWarnings} keşif hatası\n$downloadStatus\n$details\nYayınların çalışması ve izin durumu ayrıca kontrol edilmelidir.")
+            .setMessage("$scope${result.items.size} benzersiz aday kanal\n${result.newChannels} yeni • ${result.items.size-result.newChannels} önceki indirmelerde kayıtlı\n${result.scanned} ülke-kaynak taraması başarılı • ${result.failed} başarısız\n${result.sourceDomains} farklı kaynak alanı\n$diversity${result.freshSources} ilk kez taranan kaynak • ${result.discoveryWarnings} keşif hatası\n$downloadStatus\n$details\nYayınların çalışması ve izin durumu ayrıca kontrol edilmelidir.")
             .setNegativeButton("Kapat",null)
         if(result.file!=null) b.setPositiveButton("IPTV Deneme'ye ekle") { _,_ -> aiImportResult(result) }
             .setNeutralButton("M3U dosyasını dışa aktar") { _,_ ->
