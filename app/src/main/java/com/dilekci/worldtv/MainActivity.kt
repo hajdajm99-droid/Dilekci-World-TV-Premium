@@ -553,7 +553,7 @@ class MainActivity : Activity() {
     }
     private fun aiCatalogMenu() {
         val items=aiCatalogs()
-        val labels=listOf("Ülkeye göre değişen M3U adresi ekle","JSON kaynak kataloğu ekle")+items.map { "${it.mode} • ${it.address.substringBefore('?')}" }
+        val labels=listOf("Ülkeye göre değişen M3U adresi ekle","JSON kaynak kataloğu ekle","🌍 Otomatik kamu yayıncısı keşfi")+items.map { "${it.mode} • ${it.address.substringBefore('?')}" }
         AlertDialog.Builder(this).setTitle("Çoklu kaynak keşfi").setItems(labels.toTypedArray()) { _,i ->
             if(i<2) {
                 if(items.size>=40) { toast("En fazla 40 katalog eklenebilir"); return@setItems }
@@ -567,13 +567,109 @@ class MainActivity : Activity() {
                         if(!valid) toast("Geçerli HTTPS katalog adresi girin")
                         else { storeAiCatalogs((items+AiCatalog(if(i==0) "template" else "json",v)).distinct()); toast("Katalog kaydedildi") }
                     }.setNegativeButton("İptal",null).show()
-            } else AlertDialog.Builder(this).setMessage("Katalog kaldırılsın mı? Mevcut kanallar ve M3U dosyaları korunur.")
-                .setPositiveButton("Kaldır") { _,_ -> storeAiCatalogs(items.filterIndexed { n,_ -> n!=i-2 }) }.setNegativeButton("İptal",null).show()
+            } else if(i==2) aiPublisherDiscoveryMenu()
+            else AlertDialog.Builder(this).setMessage("Katalog kaldırılsın mı? Mevcut kanallar ve M3U dosyaları korunur.")
+                .setPositiveButton("Kaldır") { _,_ -> storeAiCatalogs(items.filterIndexed { n,_ -> n!=i-3 }) }.setNegativeButton("İptal",null).show()
         }.setNeutralButton("Yayıncı rehberleri") { _,_ -> aiPublisherDirectories() }
             .setNegativeButton("Kapat",null).show()
     }
     // Official organization directories are research references, not M3U feeds
     // and not grants of permission to access, test or redistribute streams.
+    // Independent, open metadata discovery. Never treat a website as a stream
+    // or authorize a third-party stream based on a directory entry.
+    private data class PublisherCandidate(val country:String,val name:String,val site:String)
+    private fun aiPublisherDiscoveryMenu() {
+        if(aiBusy) { toast("AI araması devam ediyor"); return }
+        val collator=Collator.getInstance(tr)
+        val options=listOf("ALL")+codes.sortedWith { a,b -> collator.compare(countryName(a),countryName(b)) }
+        AlertDialog.Builder(this).setTitle("Kamu yayıncısı keşfi • Ülke seç")
+            .setItems(options.map { aiScopeLabel(it) }.toTypedArray()) { _,i ->
+                aiDiscoverPublishers(options[i])
+            }.setNegativeButton("Geri") { _,_ -> aiCatalogMenu() }.show()
+    }
+    private fun aiDiscoverPublishers(scope:String) {
+        if(aiBusy || (scope!="ALL" && scope !in codes)) return
+        val world=aiWorldCountries()
+        if(world.isEmpty()) return
+        val cursor=aiPrefs.getInt("publisher_wikidata_cursor_v1",0).coerceIn(0,world.lastIndex)
+        val countries=if(scope=="ALL") (world.drop(cursor)+world.take(cursor)).take(5) else listOf(scope)
+        val progress=importStatus("Wikidata • Kamu yayıncıları araştırılıyor…")
+        aiBusy=true
+        Thread {
+            val result=runCatching {
+                val values=countries.joinToString(" ") { "\""+it+"\"" }
+                val query="""
+                    SELECT DISTINCT ?publisher ?publisherLabel ?cc ?website WHERE {
+                      VALUES ?cc { $values }
+                      ?country wdt:P297 ?cc .
+                      VALUES ?kind { wd:Q1126006 wd:Q26398 }
+                      ?publisher wdt:P31 ?kind ;
+                                 wdt:P17 ?country ;
+                                 wdt:P856 ?website .
+                      FILTER NOT EXISTS { ?publisher wdt:P576 ?closed . }
+                      SERVICE wikibase:label { bd:serviceParam wikibase:language "tr,en". }
+                    }
+                    ORDER BY ?cc ?publisher
+                    LIMIT 120
+                """.trimIndent()
+                val address="https://query.wikidata.org/sparql?format=json&query="+java.net.URLEncoder.encode(query,"UTF-8")
+                val request=okhttp3.Request.Builder().url(address)
+                    .header("Accept","application/sparql-results+json")
+                    .header("User-Agent","DilekciWorldTVPublisherDiscovery/1.0 (https://github.com/hajdajm99-droid/Dilekci-World-TV-Premium)")
+                    .get().build()
+                val response=sourceClient.newCall(request).execute().use { aiReadBody(it,512*1024) }
+                val rows=JSONObject(response).getJSONObject("results").getJSONArray("bindings")
+                val found=LinkedHashMap<String,PublisherCandidate>()
+                val blocked=Regex("(?i)(18\\+|\\bxxx\\b|\\badult\\b|porn|erotik|yetiskin)")
+                for(i in 0 until minOf(rows.length(),120)) {
+                    val row=rows.optJSONObject(i) ?: continue
+                    val country=row.optJSONObject("cc")?.optString("value").orEmpty()
+                    val name=row.optJSONObject("publisherLabel")?.optString("value").orEmpty().trim()
+                    val site=safeSourceUrl(row.optJSONObject("website")?.optString("value").orEmpty()) ?: continue
+                    if(country !in countries || name.isBlank() || name.length>180 || name.matches(Regex("Q[0-9]+"))) continue
+                    if(blocked.containsMatchIn(aiNormalize(name+" "+site))) continue
+                    val parsed=URL(site)
+                    if(parsed.query!=null || parsed.ref!=null ||
+                        parsed.path.endsWith(".m3u",true) || parsed.path.endsWith(".m3u8",true) ||
+                        parsed.path.endsWith(".mpd",true)) continue
+                    val key=country+"|"+aiNormalize(name)+"|"+parsed.host.lowercase(Locale.ROOT)
+                    found.putIfAbsent(key,PublisherCandidate(country,name,site))
+                }
+                found.values.toList()
+            }
+            runOnUiThread {
+                aiBusy=false
+                if(!isDestroyed && !isFinishing) {
+                    progress.dismiss()
+                    if(result.isSuccess && scope=="ALL") aiPrefs.edit()
+                        .putInt("publisher_wikidata_cursor_v1",(cursor+countries.size)%world.size).apply()
+                    if(result.isFailure) {
+                        AlertDialog.Builder(this).setTitle("Yayıncı keşfi • Bağlantı hatası")
+                            .setMessage("Wikidata yanıtı alınamadı veya okunamadı. Mevcut M3U katalogları ve kayıtlar etkilenmedi. Daha sonra tekrar deneyebilirsiniz.")
+                            .setPositiveButton("Tamam",null).show()
+                    } else aiShowPublisherCandidates(scope,countries,result.getOrThrow())
+                }
+            }
+        }.start()
+    }
+    private fun aiShowPublisherCandidates(scope:String,countries:List<String>,rows:List<PublisherCandidate>) {
+        val summary="Taranan ülkeler: "+countries.joinToString(", ") { countryName(it) }+
+            "\n"+rows.size+" kamu yayıncısı adayı • Wikidata\nTV veya radyo kuruluşları olabilir. M3U bağlantısı ya da kullanım izni değildir. Resmî site kaydı ayrıca doğrulanmalıdır."
+        val dialog=AlertDialog.Builder(this).setTitle("Otomatik yayıncı keşfi")
+            .setMessage(summary).setNegativeButton("Kapat",null)
+        if(rows.isNotEmpty()) dialog.setPositiveButton("Adayları göster") { _,_ ->
+            AlertDialog.Builder(this).setTitle("Kamu yayıncıları • "+rows.size)
+                .setItems(rows.map { countryName(it.country)+" • "+it.name }.toTypedArray()) { _,i ->
+                    val row=rows[i]
+                    AlertDialog.Builder(this).setTitle(row.name)
+                        .setMessage(countryName(row.country)+"\n"+row.site+
+                            "\n\nWikidata'da kayıtlı adres. Yayın bağlantısı ve kullanma izni ayrıca doğrulanmalıdır.")
+                        .setPositiveButton("Geri") { _,_ -> aiShowPublisherCandidates(scope,countries,rows) }.show()
+                }.setNegativeButton("Geri") { _,_ -> aiShowPublisherCandidates(scope,countries,rows) }.show()
+        }
+        if(scope=="ALL") dialog.setNeutralButton("Sonraki ülkeler") { _,_ -> aiDiscoverPublishers(scope) }
+        dialog.show()
+    }
     private fun aiPublisherDirectories() {
         val directories=listOf(
             "Avrupa • EBU" to "https://www.ebu.ch/about/members",
