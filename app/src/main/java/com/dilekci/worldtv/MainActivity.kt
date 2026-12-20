@@ -556,7 +556,7 @@ class MainActivity : Activity() {
         val labels=listOf("Ülkeye göre değişen M3U adresi ekle","JSON kaynak kataloğu ekle")+items.map { "${it.mode} • ${it.address.substringBefore('?')}" }
         AlertDialog.Builder(this).setTitle("Çoklu kaynak keşfi").setItems(labels.toTypedArray()) { _,i ->
             if(i<2) {
-                if(items.size>=12) { toast("En fazla 12 katalog eklenebilir"); return@setItems }
+                if(items.size>=40) { toast("En fazla 40 katalog eklenebilir"); return@setItems }
                 val field=input(if(i==0) "https://yayinci.example/{cc}.m3u" else "https://yayinci.example/sources.json")
                 AlertDialog.Builder(this).setTitle(if(i==0) "Ülke bazlı adres" else "İzinli JSON katalog")
                     .setMessage(if(i==0) "{cc} küçük harfli, {CC} büyük harfli ülke koduyla değişir. Yayıncıya ait izinli adres şablonu girin." else "Yayıncının JSON kataloğu country ve url alanları içeren sources dizisi sağlamalı. Katalogdan yalnızca aynı yayıncı alanındaki veya onaylı alanlardaki M3U adresleri okunur.")
@@ -569,7 +569,30 @@ class MainActivity : Activity() {
                     }.setNegativeButton("İptal",null).show()
             } else AlertDialog.Builder(this).setMessage("Katalog kaldırılsın mı? Mevcut kanallar ve M3U dosyaları korunur.")
                 .setPositiveButton("Kaldır") { _,_ -> storeAiCatalogs(items.filterIndexed { n,_ -> n!=i-2 }) }.setNegativeButton("İptal",null).show()
-        }.setNegativeButton("Kapat",null).show()
+        }.setNeutralButton("Yayıncı rehberleri") { _,_ -> aiPublisherDirectories() }
+            .setNegativeButton("Kapat",null).show()
+    }
+    // Official organization directories are research references, not M3U feeds
+    // and not grants of permission to access, test or redistribute streams.
+    private fun aiPublisherDirectories() {
+        val directories=listOf(
+            "Avrupa • EBU" to "https://www.ebu.ch/about/members",
+            "Asya ve Pasifik • ABU" to "https://www.abu.org.my/membership-2/",
+            "Afrika • AUB" to "https://www.uar-aub.africa/aub-presentation/",
+            "Latin Amerika • Red TAL" to "https://www.redtal.tv/en/",
+            "Orta Doğu ve Kuzey Afrika • ASBU" to "https://www.asbu.net/en/34/members"
+        )
+        AlertDialog.Builder(this).setTitle("Resmî yayıncı rehberleri")
+            .setItems(directories.map { it.first }.toTypedArray()) { _,index ->
+                val (label,address)=directories[index]
+                AlertDialog.Builder(this).setTitle(label)
+                    .setMessage("Yayıncı kuruluşlarını tanımak için resmî başvuru sayfası. M3U kaynağı değildir ve yayın kullanım izni sağlamaz.\n\n"+address)
+                    .setPositiveButton("Resmî sayfayı aç") { _,_ ->
+                        runCatching {
+                            startActivity(Intent(Intent.ACTION_VIEW,android.net.Uri.parse(address)))
+                        }.onFailure { toast("Tarayıcı bulunamadı; adresi başka cihazda açabilirsiniz.") }
+                    }.setNegativeButton("Geri") { _,_ -> aiPublisherDirectories() }.show()
+            }.setNegativeButton("Geri") { _,_ -> aiCatalogMenu() }.show()
     }
     private fun aiWebSettings() {
         val box=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(16),0,dp(16),0) }
@@ -854,7 +877,7 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle("Arama onayı")
             .setMessage(aiScopeLabel(command.country)+"\n"+groups.joinToString(", ")+
                 (if(command.country=="ALL") "\nHer aramada sıradaki 5 ülke taranır. Tüm ülkeler için aramayı tekrarlayabilirsiniz." else "")+
-                "\n10 katalog tanımlı; ülkeye uygun olanlar taranır. Yayın izinleri ayrıca doğrulanmalıdır.")
+                "\n10 yerleşik katalog; ${aiCatalogs().size}/40 ek katalog kayıtlı. Ek kataloglar dönüşümlü taranır. Yayın izinleri ayrıca doğrulanmalıdır.")
             .setPositiveButton("Kaynaklarda ara") { _,_ -> aiSearch(command) }
             .setNeutralButton("Düzenle") { _,_ ->
                 val collator=Collator.getInstance(tr)
@@ -1026,13 +1049,13 @@ class MainActivity : Activity() {
                 runOnUiThread { if(!isDestroyed && !isFinishing && progress.isShowing) progress.setMessage("Kaynak keşfi • ${countryName(cc)}") }
                 val catalogPageKey="catalog_page_$cc"
                 val catalogPage=aiPrefs.getInt(catalogPageKey,0).coerceIn(0,999999)
-                val jsonCatalogs=catalogs.filter { it.mode=="json" }
-                val rotating=if(global && jsonCatalogs.isNotEmpty()) {
-                    val index=catalogPage%jsonCatalogs.size
-                    catalogs.filter { it.mode!="json" }+(jsonCatalogs.drop(index)+jsonCatalogs.take(index)).take(2)
-                } else catalogs
+                // Bound both JSON and template lookups. Rotate per country so
+                // a large approved catalog collection does not overload the TV.
+                val index=if(catalogs.isEmpty()) 0 else catalogPage%catalogs.size
+                val batchSize=minOf(catalogs.size,if(global) 2 else 8)
+                val rotating=(catalogs.drop(index)+catalogs.take(index)).take(batchSize)
                 val (discovered,catalogErrors)=aiDiscoverCatalogs(local,rotating,domains)
-                if(global && jsonCatalogs.isNotEmpty()) aiPrefs.edit().putInt(catalogPageKey,(catalogPage+2)%1000000).apply()
+                if(catalogs.isNotEmpty()) aiPrefs.edit().putInt(catalogPageKey,(index+batchSize)%catalogs.size).apply()
                 warnings+=catalogErrors
                 val saved=(builtIns+direct+discovered).distinctBy { it.url }
                 approved.addAll(saved.map { AiScanJob(local,it,aiBuiltInCatalogName(it.url)!=null) })
@@ -1073,7 +1096,20 @@ class MainActivity : Activity() {
     }
     private fun aiOrderJobs(jobs:List<AiScanJob>,history:Map<String,Long>,countries:List<String>):List<AiScanJob> {
         val queues=jobs.distinctBy { it.command.country to it.source.url }.groupBy { it.command.country }
-            .mapValues { (_,items) -> java.util.ArrayDeque(items.sortedWith(compareBy<AiScanJob> { if(it.builtIn) 0 else 1 }.thenBy { history[aiSourceHash(it.source.url)] ?: 0L })) }
+            .mapValues { (_,items) ->
+                val byAge=compareBy<AiScanJob> { history[aiSourceHash(it.source.url)] ?: 0L }
+                val custom=java.util.ArrayDeque(items.filter { !it.builtIn }.sortedWith(byAge))
+                val builtIn=java.util.ArrayDeque(items.filter { it.builtIn }.sortedWith(byAge))
+                val mixed=java.util.ArrayDeque<AiScanJob>()
+                // Give approved extra catalogs a fair share even when built-in
+                // indexes nearly fill the global job budget.
+                while(custom.isNotEmpty() || builtIn.isNotEmpty()) {
+                    custom.pollFirst()?.let { mixed.add(it) }
+                    builtIn.pollFirst()?.let { mixed.add(it) }
+                    builtIn.pollFirst()?.let { mixed.add(it) }
+                }
+                mixed
+            }
         val ordered=mutableListOf<AiScanJob>()
         // 5 countries x up to 8 built-ins, plus room for configured sources.
         while(ordered.size<45) {
