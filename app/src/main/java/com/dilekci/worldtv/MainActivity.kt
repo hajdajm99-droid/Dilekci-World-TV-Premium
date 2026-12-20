@@ -578,6 +578,30 @@ class MainActivity : Activity() {
     // Independent, open metadata discovery. Never treat a website as a stream
     // or authorize a third-party stream based on a directory entry.
     private data class PublisherCandidate(val country:String,val name:String,val site:String)
+    // Isolated public metadata client; no credentials are sent, and the
+    // existing playlist/PocketPal networking settings are not changed.
+    private val publisherClient by lazy { sourceClient.newBuilder()
+        .connectTimeout(12,java.util.concurrent.TimeUnit.SECONDS)
+        .readTimeout(35,java.util.concurrent.TimeUnit.SECONDS)
+        .callTimeout(45,java.util.concurrent.TimeUnit.SECONDS).build() }
+    private fun aiPublisherError(error:Throwable?):String = when(error) {
+        is HttpFailure -> when(error.status) {
+            400 -> "HTTP 400 • Sorgu biçimi kabul edilmedi."
+            403 -> "HTTP 403 • Sunucu erişimi reddetti."
+            429 -> "HTTP 429 • Sorgu sınırı. Daha sonra tekrar deneyin."
+            in 500..599 -> "HTTP "+error.status+" • Wikidata sunucu hatası."
+            in 300..399 -> "HTTP "+error.status+" • Sunucu yönlendirme döndürdü."
+            else -> "HTTP "+error.status+" • Beklenmeyen sunucu yanıtı."
+        }
+        is java.net.UnknownHostException -> "DNS • Wikidata alan adı çözülemedi."
+        is javax.net.ssl.SSLException -> "TLS • Güvenli bağlantı kurulamadı."
+        is java.net.SocketTimeoutException -> "Zaman aşımı • Sunucu zamanında yanıt vermedi."
+        is java.io.InterruptedIOException -> "Zaman aşımı veya kesilen bağlantı."
+        is org.json.JSONException -> "JSON • Sunucu yanıtı beklenen veri biçiminde değil."
+        is ListLimit -> "Yanıt boyutu güvenli sınırı aştı."
+        is java.io.IOException -> "Ağ • Sunucu bağlantısı kesildi veya kurulamadı."
+        else -> "Yanıt işleme hatası • "+(error?.javaClass?.simpleName ?: "Bilinmiyor")
+    }
     private fun aiPublisherDiscoveryMenu() {
         if(aiBusy) { toast("AI araması devam ediyor"); return }
         val collator=Collator.getInstance(tr)
@@ -599,7 +623,12 @@ class MainActivity : Activity() {
             val result=runCatching {
                 val values=countries.joinToString(" ") { "\""+it+"\"" }
                 val query="""
-                    SELECT DISTINCT ?publisher ?publisherLabel ?cc ?website WHERE {
+                    PREFIX wd: <http://www.wikidata.org/entity/>
+                    PREFIX wdt: <http://www.wikidata.org/prop/direct/>
+                    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+                    SELECT DISTINCT ?publisher ?cc ?website
+                      (COALESCE(?trLabel, ?enLabel, STRAFTER(STR(?publisher),"entity/")) AS ?publisherLabel)
+                    WHERE {
                       VALUES ?cc { $values }
                       ?country wdt:P297 ?cc .
                       VALUES ?kind { wd:Q1126006 wd:Q26398 }
@@ -607,17 +636,18 @@ class MainActivity : Activity() {
                                  wdt:P17 ?country ;
                                  wdt:P856 ?website .
                       FILTER NOT EXISTS { ?publisher wdt:P576 ?closed . }
-                      SERVICE wikibase:label { bd:serviceParam wikibase:language "tr,en". }
+                      OPTIONAL { ?publisher rdfs:label ?trLabel . FILTER(LANG(?trLabel)="tr") }
+                      OPTIONAL { ?publisher rdfs:label ?enLabel . FILTER(LANG(?enLabel)="en") }
                     }
                     ORDER BY ?cc ?publisher
                     LIMIT 120
                 """.trimIndent()
-                val address="https://query.wikidata.org/sparql?format=json&query="+java.net.URLEncoder.encode(query,"UTF-8")
+                val address="https://query-next.wikidata.org/sparql?timeout=25s&query="+java.net.URLEncoder.encode(query,"UTF-8")
                 val request=okhttp3.Request.Builder().url(address)
                     .header("Accept","application/sparql-results+json")
                     .header("User-Agent","DilekciWorldTVPublisherDiscovery/1.0 (https://github.com/hajdajm99-droid/Dilekci-World-TV-Premium)")
                     .get().build()
-                val response=sourceClient.newCall(request).execute().use { aiReadBody(it,512*1024) }
+                val response=publisherClient.newCall(request).execute().use { aiReadBody(it,512*1024) }
                 val rows=JSONObject(response).getJSONObject("results").getJSONArray("bindings")
                 val found=LinkedHashMap<String,PublisherCandidate>()
                 val blocked=Regex("(?i)(18\\+|\\bxxx\\b|\\badult\\b|porn|erotik|yetiskin)")
@@ -645,7 +675,9 @@ class MainActivity : Activity() {
                         .putInt("publisher_wikidata_cursor_v1",(cursor+countries.size)%world.size).apply()
                     if(result.isFailure) {
                         AlertDialog.Builder(this).setTitle("Yayıncı keşfi • Bağlantı hatası")
-                            .setMessage("Wikidata yanıtı alınamadı veya okunamadı. Mevcut M3U katalogları ve kayıtlar etkilenmedi. Daha sonra tekrar deneyebilirsiniz.")
+                            .setMessage("Wikidata v2 • "+aiPublisherError(result.exceptionOrNull())+
+                                "\nTaranan: "+countries.joinToString(", ") { countryName(it) }+
+                                "\nMevcut M3U katalogları ve kayıtlar etkilenmedi.")
                             .setPositiveButton("Tamam",null).show()
                     } else aiShowPublisherCandidates(scope,countries,result.getOrThrow())
                 }
