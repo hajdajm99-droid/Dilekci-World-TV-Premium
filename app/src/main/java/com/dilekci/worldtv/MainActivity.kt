@@ -714,8 +714,10 @@ class MainActivity : Activity() {
     private fun openOfficialLive(plus:Boolean) {
         officialLiveDialog?.dismiss()
         val label=if(plus) "EBS+" else "EBS"
-        val path=if(plus) "/embed/ebsplus" else "/embed/ebs"
-        val address="https://audiovisual.ec.europa.eu"+path+"?language=INT"
+        // Exact publisher player destination confirmed on the tablet for both channels.
+        val reference=if(plus) "ebsplus" else "ebs"
+        val path="/corporateplayer/index.html"
+        val address="https://audiovisual.ec.europa.eu"+path+"?reference="+reference+"&language=INT"
         val dialog=android.app.Dialog(this,android.R.style.Theme_Material_NoActionBar)
         dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED)
         val web=try { android.webkit.WebView(this) } catch(e:Exception) {
@@ -728,24 +730,26 @@ class MainActivity : Activity() {
         val header=LinearLayout(this).apply {
             orientation=LinearLayout.HORIZONTAL
             gravity=Gravity.CENTER_VERTICAL
-            setPadding(dp(12),dp(4),dp(12),dp(4))
+            setPadding(dp(20),dp(4),dp(20),dp(4))
         }
         val title=TextView(this).apply {
             text=label+" • Avrupa Komisyonu"
             setTextColor(android.graphics.Color.WHITE)
             textSize=16f
+            setPadding(dp(20),dp(6),dp(20),0)
         }
         val status=TextView(this).apply {
             text="Sayfa hazırlanıyor…"
             setTextColor(android.graphics.Color.WHITE)
             textSize=14f
-            setPadding(dp(12),0,dp(12),dp(4))
-            maxLines=2
+            setPadding(dp(20),0,dp(20),dp(4))
+            maxLines=3
         }
         var failed=false
         var finished=false
         var resourceErrors=0
         var scriptErrors=0
+        var blockedTarget=""
         var disposed=false
         val timer=android.os.Handler(android.os.Looper.getMainLooper())
         val timeout=Runnable {
@@ -759,7 +763,7 @@ class MainActivity : Activity() {
         fun loadPlayer() {
             if(disposed) return
             web.stopLoading()
-            failed=false; finished=false; resourceErrors=0; scriptErrors=0
+            failed=false; finished=false; resourceErrors=0; scriptErrors=0; blockedTarget=""
             status.text="Resmî sayfa yükleniyor…"
             timer.removeCallbacks(timeout)
             timer.postDelayed(timeout,30000L)
@@ -782,16 +786,42 @@ class MainActivity : Activity() {
                         "\nYardımcı kaynak hatası: "+resourceErrors+
                         "\nJavaScript hata bildirimi: "+scriptErrors+
                         "\nDonanım hızlandırma: "+(if(web.isHardwareAccelerated) "Açık" else "Kapalı")+
+                        (if(blockedTarget.isNotEmpty()) "\nEngellenen sayfa: "+blockedTarget else "")+
                         "\nSayfanın tamamlanması video akışının çalıştığını kanıtlamaz.")
                     .setPositiveButton("Tamam",null).show()
             }
         }
         val close=Button(this).apply { text="Kapat"; setOnClickListener { dialog.dismiss() } }
-        header.addView(title,LinearLayout.LayoutParams(0,-2,1f))
-        header.addView(reload,LinearLayout.LayoutParams(-2,-2))
-        header.addView(browser,LinearLayout.LayoutParams(-2,-2))
-        header.addView(details,LinearLayout.LayoutParams(-2,-2))
-        header.addView(close,LinearLayout.LayoutParams(-2,-2))
+        val buttons=listOf(reload,browser,details,close)
+        fun buttonBackground(color:Int,stroke:Int):android.graphics.drawable.GradientDrawable =
+            android.graphics.drawable.GradientDrawable().apply {
+                setColor(color)
+                cornerRadius=dp(6).toFloat()
+                setStroke(dp(2),stroke)
+            }
+        web.id=View.generateViewId()
+        buttons.forEach { button ->
+            button.id=View.generateViewId()
+            button.isFocusable=true
+            button.isFocusableInTouchMode=true
+            button.backgroundTintList=null
+            button.setTextColor(android.graphics.Color.WHITE)
+            button.textSize=14f
+            button.setSingleLine(true)
+            button.background=android.graphics.drawable.StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_focused),buttonBackground(0xFF1265C6.toInt(),0xFFFFD65A.toInt()))
+                addState(intArrayOf(),buttonBackground(0xFF34445D.toInt(),0xFF64748B.toInt()))
+            }
+            header.addView(button,LinearLayout.LayoutParams(0,dp(46),1f).apply { setMargins(dp(3),0,dp(3),0) })
+        }
+        buttons.forEachIndexed { i,button ->
+            button.nextFocusLeftId=buttons[(i+buttons.size-1)%buttons.size].id
+            button.nextFocusRightId=buttons[(i+1)%buttons.size].id
+            button.nextFocusUpId=button.id
+            button.nextFocusDownId=web.id
+        }
+        web.nextFocusUpId=reload.id
+        layout.addView(title,LinearLayout.LayoutParams(-1,-2))
         layout.addView(header,LinearLayout.LayoutParams(-1,-2))
         layout.addView(status,LinearLayout.LayoutParams(-1,-2))
         layout.addView(web,LinearLayout.LayoutParams(-1,0,1f))
@@ -822,16 +852,23 @@ class MainActivity : Activity() {
             override fun shouldOverrideUrlLoading(view:android.webkit.WebView,request:android.webkit.WebResourceRequest):Boolean {
                 if(!request.isForMainFrame) return false
                 val u=request.url
+                val approvedPlayer=u.isHierarchical && u.path==path &&
+                    u.getQueryParameters("reference")==listOf(reference) &&
+                    u.getQueryParameters("language")==listOf("INT")
                 val blocked=u.scheme!="https" || u.host!="audiovisual.ec.europa.eu" ||
-                    (u.port!=-1 && u.port!=443) || (u.path!=path && u.path!=path+"/")
-                if(blocked) fail("Güvenlik nedeniyle farklı sayfaya geçiş engellendi. Tarayıcıyı deneyin.")
+                    u.userInfo!=null || (u.port!=-1 && u.port!=443) || !approvedPlayer
+                if(blocked) {
+                    // Show host/path only; never expose query strings or credentials.
+                    blockedTarget=((u.host ?: "(alan yok)")+(u.path ?: "")).take(180)
+                    fail("Farklı sayfa engellendi. Durum düğmesinden adresi inceleyin.")
+                }
                 return blocked
             }
             override fun onPageFinished(view:android.webkit.WebView,url:String) {
                 if(disposed || failed || url=="about:blank") return
                 finished=true
                 timer.removeCallbacks(timeout)
-                status.text="Sayfa yüklendi • Oynat düğmesini kullanın; siyahsa Durum veya Tarayıcı."
+                status.text="Sayfa yüklendi • ↓ Oynatıcı, ↑ Menü • Görüntü yoksa Durum."
             }
             override fun onReceivedError(view:android.webkit.WebView,request:android.webkit.WebResourceRequest,error:android.webkit.WebResourceError) {
                 if(disposed) return
@@ -851,6 +888,39 @@ class MainActivity : Activity() {
         web.setDownloadListener { _,_,_,_,_ -> toast("Bu oynatıcıda dosya indirme kapalı.") }
         dialog.setContentView(layout)
         dialog.setCancelable(true)
+        // Handle TV remote navigation before the WebView can consume menu keys.
+        dialog.setOnKeyListener { _,key,event ->
+            val index=buttons.indexOfFirst { it.hasFocus() }
+            val released=event.action==KeyEvent.ACTION_UP && !event.isCanceled
+            when {
+                key==KeyEvent.KEYCODE_BACK -> {
+                    if(released) dialog.dismiss()
+                    true
+                }
+                index>=0 && key in listOf(KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT,
+                    KeyEvent.KEYCODE_DPAD_UP,KeyEvent.KEYCODE_DPAD_DOWN,KeyEvent.KEYCODE_DPAD_CENTER,
+                    KeyEvent.KEYCODE_ENTER,KeyEvent.KEYCODE_NUMPAD_ENTER) -> {
+                    if(released) when(key) {
+                        KeyEvent.KEYCODE_DPAD_LEFT -> buttons[(index+buttons.size-1)%buttons.size].requestFocus()
+                        KeyEvent.KEYCODE_DPAD_RIGHT -> buttons[(index+1)%buttons.size].requestFocus()
+                        KeyEvent.KEYCODE_DPAD_UP -> buttons[index].requestFocus()
+                        KeyEvent.KEYCODE_DPAD_DOWN -> if(finished && !failed) web.requestFocus() else buttons[index].requestFocus()
+                        else -> buttons[index].performClick()
+                    }
+                    true
+                }
+                index<0 && key==KeyEvent.KEYCODE_DPAD_UP -> {
+                    if(released) reload.requestFocus()
+                    true
+                }
+                !web.hasFocus() && index<0 && key in listOf(KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT,
+                    KeyEvent.KEYCODE_DPAD_DOWN,KeyEvent.KEYCODE_DPAD_CENTER,KeyEvent.KEYCODE_ENTER) -> {
+                    if(released) reload.requestFocus()
+                    true
+                }
+                else -> false
+            }
+        }
         dialog.setOnDismissListener {
             disposed=true
             timer.removeCallbacksAndMessages(null)
@@ -864,8 +934,9 @@ class MainActivity : Activity() {
         officialLiveDialog=dialog
         dialog.show()
         dialog.window?.setLayout(-1,-1)
-        web.requestFocus()
         loadPlayer()
+        reload.requestFocus()
+        reload.post { if(!disposed && dialog.isShowing) reload.requestFocus() }
     }
     private fun aiPublisherDirectories() {
         val directories=listOf(
