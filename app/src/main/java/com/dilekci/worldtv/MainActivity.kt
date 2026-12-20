@@ -714,8 +714,10 @@ class MainActivity : Activity() {
     private fun openOfficialLive(plus:Boolean) {
         officialLiveDialog?.dismiss()
         val label=if(plus) "EBS+" else "EBS"
-        val address="https://audiovisual.ec.europa.eu/embed/"+(if(plus) "ebsplus" else "ebs")+"?language=INT"
+        val path=if(plus) "/embed/ebsplus" else "/embed/ebs"
+        val address="https://audiovisual.ec.europa.eu"+path+"?language=INT"
         val dialog=android.app.Dialog(this,android.R.style.Theme_Material_NoActionBar)
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED)
         val web=try { android.webkit.WebView(this) } catch(e:Exception) {
             toast("Resmî oynatıcı açılamadı: Android WebView kullanılamıyor."); return
         }
@@ -728,18 +730,72 @@ class MainActivity : Activity() {
             gravity=Gravity.CENTER_VERTICAL
             setPadding(dp(12),dp(4),dp(12),dp(4))
         }
-        val status=TextView(this).apply {
-            text=label+" • Kaynak: Avrupa Birliği / European Commission"
+        val title=TextView(this).apply {
+            text=label+" • Avrupa Komisyonu"
             setTextColor(android.graphics.Color.WHITE)
             textSize=16f
         }
-        val reload=Button(this).apply { text="Yenile"; setOnClickListener { web.loadUrl(address) } }
+        val status=TextView(this).apply {
+            text="Sayfa hazırlanıyor…"
+            setTextColor(android.graphics.Color.WHITE)
+            textSize=14f
+            setPadding(dp(12),0,dp(12),dp(4))
+            maxLines=2
+        }
+        var failed=false
+        var finished=false
+        var resourceErrors=0
+        var scriptErrors=0
+        var disposed=false
+        val timer=android.os.Handler(android.os.Looper.getMainLooper())
+        val timeout=Runnable {
+            if(!disposed && !finished && !failed) status.text="Sayfa yüklemesi tamamlanmadı. Yenile veya Tarayıcı."
+        }
+        fun fail(message:String) {
+            failed=true
+            timer.removeCallbacks(timeout)
+            if(!disposed) status.text=message
+        }
+        fun loadPlayer() {
+            if(disposed) return
+            web.stopLoading()
+            failed=false; finished=false; resourceErrors=0; scriptErrors=0
+            status.text="Resmî sayfa yükleniyor…"
+            timer.removeCallbacks(timeout)
+            timer.postDelayed(timeout,30000L)
+            web.loadUrl(address)
+        }
+        val reload=Button(this).apply { text="Yenile"; setOnClickListener { loadPlayer() } }
+        val browser=Button(this).apply {
+            text="Tarayıcı"
+            setOnClickListener {
+                runCatching { startActivity(Intent(Intent.ACTION_VIEW,android.net.Uri.parse(address))) }
+                    .onFailure { toast("Uygun tarayıcı bulunamadı.") }
+            }
+        }
+        val details=Button(this).apply {
+            text="Durum"
+            setOnClickListener {
+                AlertDialog.Builder(this@MainActivity).setTitle(label+" • Oynatıcı durumu")
+                    .setMessage("Sayfa tamamlandı: "+(if(finished) "Evet" else "Hayır")+
+                        "\nAna sayfa hatası: "+(if(failed) "Evet" else "Hayır")+
+                        "\nYardımcı kaynak hatası: "+resourceErrors+
+                        "\nJavaScript hata bildirimi: "+scriptErrors+
+                        "\nDonanım hızlandırma: "+(if(web.isHardwareAccelerated) "Açık" else "Kapalı")+
+                        "\nSayfanın tamamlanması video akışının çalıştığını kanıtlamaz.")
+                    .setPositiveButton("Tamam",null).show()
+            }
+        }
         val close=Button(this).apply { text="Kapat"; setOnClickListener { dialog.dismiss() } }
-        header.addView(status,LinearLayout.LayoutParams(0,-2,1f))
+        header.addView(title,LinearLayout.LayoutParams(0,-2,1f))
         header.addView(reload,LinearLayout.LayoutParams(-2,-2))
+        header.addView(browser,LinearLayout.LayoutParams(-2,-2))
+        header.addView(details,LinearLayout.LayoutParams(-2,-2))
         header.addView(close,LinearLayout.LayoutParams(-2,-2))
         layout.addView(header,LinearLayout.LayoutParams(-1,-2))
+        layout.addView(status,LinearLayout.LayoutParams(-1,-2))
         layout.addView(web,LinearLayout.LayoutParams(-1,0,1f))
+        web.setBackgroundColor(android.graphics.Color.BLACK)
         web.settings.apply {
             javaScriptEnabled=true
             domStorageEnabled=true
@@ -753,24 +809,51 @@ class MainActivity : Activity() {
         android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(web,false)
         web.isFocusable=true
         web.isFocusableInTouchMode=true
+        web.webChromeClient=object:android.webkit.WebChromeClient() {
+            override fun onProgressChanged(view:android.webkit.WebView,newProgress:Int) {
+                if(!disposed && !failed && !finished) status.text="Resmî sayfa yükleniyor: %"+newProgress
+            }
+            override fun onConsoleMessage(message:android.webkit.ConsoleMessage):Boolean {
+                if(!disposed && message.messageLevel()==android.webkit.ConsoleMessage.MessageLevel.ERROR) scriptErrors++
+                return true
+            }
+        }
         web.webViewClient=object:android.webkit.WebViewClient() {
             override fun shouldOverrideUrlLoading(view:android.webkit.WebView,request:android.webkit.WebResourceRequest):Boolean {
                 if(!request.isForMainFrame) return false
                 val u=request.url
-                return u.scheme!="https" || u.host!="audiovisual.ec.europa.eu" ||
-                    (u.port!=-1 && u.port!=443) || u.path!=(if(plus) "/embed/ebsplus" else "/embed/ebs")
+                val blocked=u.scheme!="https" || u.host!="audiovisual.ec.europa.eu" ||
+                    (u.port!=-1 && u.port!=443) || (u.path!=path && u.path!=path+"/")
+                if(blocked) fail("Güvenlik nedeniyle farklı sayfaya geçiş engellendi. Tarayıcıyı deneyin.")
+                return blocked
+            }
+            override fun onPageFinished(view:android.webkit.WebView,url:String) {
+                if(disposed || failed || url=="about:blank") return
+                finished=true
+                timer.removeCallbacks(timeout)
+                status.text="Sayfa yüklendi • Oynat düğmesini kullanın; siyahsa Durum veya Tarayıcı."
             }
             override fun onReceivedError(view:android.webkit.WebView,request:android.webkit.WebResourceRequest,error:android.webkit.WebResourceError) {
-                if(request.isForMainFrame) status.text=label+" • Bağlantı hatası. Yenile veya Kapat."
+                if(disposed) return
+                if(request.isForMainFrame) fail("Ana sayfa bağlantı hatası ("+error.errorCode+"). Yenile veya Tarayıcı.")
+                else resourceErrors++
             }
             override fun onReceivedHttpError(view:android.webkit.WebView,request:android.webkit.WebResourceRequest,errorResponse:android.webkit.WebResourceResponse) {
-                if(request.isForMainFrame) status.text=label+" • HTTP "+errorResponse.statusCode+". Yenile veya Kapat."
+                if(disposed) return
+                if(request.isForMainFrame) fail("Ana sayfa HTTP "+errorResponse.statusCode+". Yenile veya Tarayıcı.")
+                else resourceErrors++
+            }
+            override fun onReceivedSslError(view:android.webkit.WebView,handler:android.webkit.SslErrorHandler,error:android.net.http.SslError) {
+                handler.cancel()
+                fail("Güvenli bağlantı doğrulanamadı. Sertifika hatası.")
             }
         }
         web.setDownloadListener { _,_,_,_,_ -> toast("Bu oynatıcıda dosya indirme kapalı.") }
         dialog.setContentView(layout)
         dialog.setCancelable(true)
         dialog.setOnDismissListener {
+            disposed=true
+            timer.removeCallbacksAndMessages(null)
             if(officialLiveDialog===dialog) officialLiveDialog=null
             web.stopLoading()
             web.onPause()
@@ -782,7 +865,7 @@ class MainActivity : Activity() {
         dialog.show()
         dialog.window?.setLayout(-1,-1)
         web.requestFocus()
-        web.loadUrl(address)
+        loadPlayer()
     }
     private fun aiPublisherDirectories() {
         val directories=listOf(
