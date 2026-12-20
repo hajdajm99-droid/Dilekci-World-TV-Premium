@@ -553,7 +553,7 @@ class MainActivity : Activity() {
     }
     private fun aiCatalogMenu() {
         val items=aiCatalogs()
-        val labels=listOf("Ülkeye göre değişen M3U adresi ekle","JSON kaynak kataloğu ekle","🌍 Otomatik kamu yayıncısı keşfi","📺 Resmî canlı yayınlar (EBS / EBS+)")+items.map { "${it.mode} • ${it.address.substringBefore('?')}" }
+        val labels=listOf("Ülkeye göre değişen M3U adresi ekle","JSON kaynak kataloğu ekle","🌍 Otomatik kamu yayıncısı keşfi","📺 Resmî canlı yayınlar (EBS / EBS+)","M3U katalog dizini keşfi","Ek katalog adayları (2)")+items.map { "${it.mode} • ${it.address.substringBefore('?')}" }
         AlertDialog.Builder(this).setTitle("Çoklu kaynak keşfi").setItems(labels.toTypedArray()) { _,i ->
             if(i<2) {
                 if(items.size>=40) { toast("En fazla 40 katalog eklenebilir"); return@setItems }
@@ -569,11 +569,169 @@ class MainActivity : Activity() {
                     }.setNegativeButton("İptal",null).show()
             } else if(i==2) aiPublisherDiscoveryMenu()
             else if(i==3) showOfficialLiveMenu()
+            else if(i==4) aiCatalogIndexMenu()
+            else if(i==5) aiExtraCatalogCandidates()
             else AlertDialog.Builder(this).setMessage("Katalog kaldırılsın mı? Mevcut kanallar ve M3U dosyaları korunur.")
-                .setPositiveButton("Kaldır") { _,_ -> storeAiCatalogs(items.filterIndexed { n,_ -> n!=i-4 }) }.setNegativeButton("İptal",null).show()
+                .setPositiveButton("Kaldır") { _,_ -> storeAiCatalogs(items.filterIndexed { n,_ -> n!=i-6 }) }.setNegativeButton("İptal",null).show()
         }.setNeutralButton("Yayıncı rehberleri") { _,_ -> aiPublisherDirectories() }
             .setNegativeButton("Kapat",null).show()
     }
+    // Review-only catalog suggestions. Inclusion claims are from each
+    // catalog publisher; they are not independent rights verification.
+    private data class ExtraCatalogCandidate(val name:String,val country:String,val url:String,val evidence:String)
+    private val aiExtraCandidates=listOf(
+        ExtraCatalogCandidate("ColdOpen","ALL","https://iptv.coldopen.dev/channels.m3u",
+            "https://github.com/searlsco/iptv"),
+        ExtraCatalogCandidate("M3UPT","PT","https://m3upt.com/iptv",
+            "https://github.com/LITUATUI/M3UPT")
+    )
+    private fun aiExtraCatalogCandidates() {
+        val saved=aiCatalogs()
+        AlertDialog.Builder(this).setTitle("Ek M3U katalog adayları")
+            .setItems(aiExtraCandidates.map { c ->
+                c.name+" • "+(if(c.country=="ALL") "Çok ülkeli" else countryName(c.country))+
+                    (if(saved.any { it.mode=="approved_extra" && it.address==c.url }) " (Kayıtlı)" else " (Onay bekliyor)")
+            }.toTypedArray()) { _,i ->
+                val c=aiExtraCandidates[i]
+                val registered=saved.any { it.mode=="approved_extra" && it.address==c.url }
+                val dlg=AlertDialog.Builder(this).setTitle(c.name)
+                    .setMessage("Katalog sağlayıcısı herkese açık yayınları listelediğini bildiriyor. Her yayının izin durumu, bölgesel erişimi ve içerik uygunluğu ayrıca doğrulanmalıdır.\n\nKaynak açıklaması: "+c.evidence+
+                        "\n\nYalnızca izinli olduğu doğrulanmış bir kaynağı kaydedin. Ülke, kategori, bilinen kanal adı ve HTTPS filtreleri korunur.")
+                    .setNeutralButton("Kaynak açıklaması") { _,_ ->
+                        runCatching { startActivity(Intent(Intent.ACTION_VIEW,android.net.Uri.parse(c.evidence))) }
+                            .onFailure { toast("Tarayıcı bulunamadı") }
+                    }.setNegativeButton("Geri") { _,_ -> aiExtraCatalogCandidates() }
+                if(!registered) dlg.setPositiveButton("İzni doğruladım, kaydet") { _,_ ->
+                    val current=aiCatalogs()
+                    if(current.size>=40) toast("En fazla 40 ek katalog kaydedilebilir")
+                    else {
+                        storeAiCatalogs((current+AiCatalog("approved_extra",c.url)).distinct())
+                        toast("Ek katalog kaydedildi")
+                    }
+                }
+                dlg.show()
+            }.setNegativeButton("Geri") { _,_ -> aiCatalogMenu() }.show()
+    }
+    // Search only explicit published links in user-confirmed public catalog
+    // indexes. No general web crawl, guessed paths, or automatic stream import.
+    private val catalogueIndexClient by lazy {
+        okhttp3.OkHttpClient.Builder()
+            .proxy(java.net.Proxy.NO_PROXY)
+            .dns(object:okhttp3.Dns {
+                override fun lookup(hostname:String):List<java.net.InetAddress> {
+                    val answers=okhttp3.Dns.SYSTEM.lookup(hostname)
+                    // Limit discovery to ordinary public IPv4 addresses.
+                    val safe=answers.filter { a ->
+                        if(a !is java.net.Inet4Address || a.isAnyLocalAddress || a.isLoopbackAddress ||
+                            a.isLinkLocalAddress || a.isSiteLocalAddress || a.isMulticastAddress) false
+                        else {
+                            val b=a.address.map { it.toInt() and 255 }
+                            b[0] in 1..223 && b[0]!=127 &&
+                                !(b[0]==100 && b[1] in 64..127) &&
+                                !(b[0]==192 && b[1]==0) &&
+                                !(b[0]==198 && b[1] in 18..19) &&
+                                !(b[0]==198 && b[1]==51 && b[2]==100) &&
+                                !(b[0]==203 && b[1]==0 && b[2]==113)
+                        }
+                    }
+                    if(safe.isEmpty() || safe.size!=answers.count { it is java.net.Inet4Address })
+                        throw java.net.UnknownHostException("Yalnızca herkese açık IPv4 adresleri")
+                    return safe
+                }
+            })
+            .followRedirects(false).followSslRedirects(false)
+            .connectTimeout(7,java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(10,java.util.concurrent.TimeUnit.SECONDS)
+            .callTimeout(12,java.util.concurrent.TimeUnit.SECONDS).build()
+    }
+    private fun aiIndexAddress(value:String):String? {
+        val address=safeSourceUrl(value) ?: return null
+        val u=URL(address)
+        return address.takeIf { u.query==null && (u.port==-1 || u.port==443) &&
+            u.host.matches(Regex("(?i)^[a-z0-9][a-z0-9.-]*\\.[a-z]{2,}$")) &&
+            !u.host.contains("..") }
+    }
+    private fun aiCatalogIndexMenu() {
+        if(aiBusy) { toast("AI araması devam ediyor"); return }
+        val field=input("İzinli katalog dizini HTTPS adresleri").apply {
+            setSingleLine(false)
+            minLines=3
+            maxLines=6
+            inputType=android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
+        }
+        AlertDialog.Builder(this).setTitle("M3U katalog dizini keşfi")
+            .setMessage("Yayıncıların veya yetkili katalog sağlayıcılarının izinli, herkese açık liste dizini sayfalarını girin (en fazla 5, her satıra bir adres). Tek kanal oynatıcı adresi girmeyin. Yalnızca sayfalarda açıkça yayımlanan aynı alan adlı M3U bağlantıları aday olarak gösterilir. Yeni yayın eklenmez. Web arama API anahtarı gerekmez.")
+            .setView(field)
+            .setPositiveButton("İzinli dizinleri incele") { _,_ ->
+                val entries=field.text.toString().lineSequence().map { it.trim() }.filter { it.isNotBlank() }.distinct().toList()
+                val pages=entries.mapNotNull { aiIndexAddress(it) }
+                if(pages.isEmpty() || entries.size>5 || entries.size!=pages.size ||
+                    pages.any { m3uAddress(it)!=null }) toast("1–5 geçerli HTTPS katalog dizini adresi girin")
+                else aiInspectIndexPages(pages)
+            }.setNegativeButton("Geri") { _,_ -> aiCatalogMenu() }.show()
+    }
+    private fun aiInspectIndexPages(pages:List<String>) {
+        if(aiBusy) return
+        aiBusy=true
+        val progress=importStatus("İzinli katalog dizinleri inceleniyor…")
+        Thread {
+            val candidates=LinkedHashMap<String,String>()
+            var failures=0
+            val blocked=Regex("(?i)(18\\+|\\bxxx\\b|\\badult\\b|porn|erotik|yetiskin)")
+            for(page in pages) {
+                try {
+                    if(blocked.containsMatchIn(aiNormalize(page))) { failures++; continue }
+                    val root=URL(page)
+                    val req=okhttp3.Request.Builder().url(page)
+                        .header("Accept","text/html,application/xhtml+xml")
+                        .header("User-Agent","DilekciWorldTVCatalogDiscovery/1.0")
+                        .get().build()
+                    val html=catalogueIndexClient.newCall(req).execute().use { response ->
+                        val type=response.header("Content-Type").orEmpty().lowercase(Locale.ROOT)
+                        if(!type.startsWith("text/html") && !type.startsWith("application/xhtml+xml"))
+                            error("HTML katalog dizini değil")
+                        aiReadBody(response,512*1024)
+                    }
+                    @Suppress("DEPRECATION")
+                    val spans=android.text.Html.fromHtml(html)
+                    for(link in spans.getSpans(0,spans.length,android.text.style.URLSpan::class.java)) {
+                        val target=runCatching { URL(root,link.url).toString() }.getOrNull() ?: continue
+                        val candidate=aiIndexAddress(target)?.let { m3uAddress(it) } ?: continue
+                        if(!URL(candidate).host.equals(root.host,true)) continue
+                        val label=spans.subSequence(spans.getSpanStart(link),spans.getSpanEnd(link)).toString()
+                        if(blocked.containsMatchIn(aiNormalize(label+" "+candidate))) continue
+                        if(candidates.size<40) candidates.putIfAbsent(candidate,page)
+                    }
+                } catch(e:Exception) { failures++ }
+            }
+            runOnUiThread {
+                aiBusy=false
+                if(isDestroyed || isFinishing) return@runOnUiThread
+                progress.dismiss()
+                aiShowIndexResults(pages.size,failures,candidates)
+            }
+        }.start()
+    }
+    private fun aiShowIndexResults(total:Int,failures:Int,candidates:Map<String,String>) {
+        val rows=candidates.entries.toList()
+        val message="Okunan dizin: "+(total-failures)+" / "+total+
+            "\nM3U bağlantı adayı: "+rows.size+"\n"+
+            "Adayların çok kanallı liste olduğu, yayın izinleri ve içerik uygunluğu ayrıca doğrulanmalı. Tek HLS yayın adresleri de bulunabilir. Hiçbir kanal veya katalog otomatik kaydedilmedi."
+        val dialog=AlertDialog.Builder(this).setTitle("M3U dizin keşfi sonucu")
+            .setMessage(message).setNegativeButton("Kapat",null)
+        if(rows.isNotEmpty()) dialog.setPositiveButton("Adayları incele") { _,_ ->
+            AlertDialog.Builder(this).setTitle("Katalog bağlantı adayları")
+                .setItems(rows.map { it.key }.toTypedArray()) { _,i ->
+                    val item=rows[i]
+                    AlertDialog.Builder(this).setTitle("M3U bağlantı adayı")
+                        .setMessage(item.key+"\n\nKaynak dizin: "+item.value+
+                            "\n\nBu adres henüz izinli çoklu katalog olarak doğrulanmadı.")
+                        .setPositiveButton("Geri") { _,_ -> aiShowIndexResults(total,failures,candidates) }.show()
+                }.setNegativeButton("Geri") { _,_ -> aiShowIndexResults(total,failures,candidates) }.show()
+        }
+        dialog.show()
+    }
+
     // Official organization directories are research references, not M3U feeds
     // and not grants of permission to access, test or redistribute streams.
     // Independent, open metadata discovery. Never treat a website as a stream
@@ -979,7 +1137,11 @@ class MainActivity : Activity() {
         val out=LinkedHashMap<String,AiSource>(); var failures=0
         for(catalog in catalogs) {
             try {
-                if(catalog.mode=="template") {
+                if(catalog.mode=="approved_extra") {
+                    val extra=aiExtraCandidates.firstOrNull { it.url==catalog.address } ?: continue
+                    if(extra.country=="ALL" || extra.country==command.country)
+                        out[extra.url]=AiSource("ALL",extra.url)
+                } else if(catalog.mode=="template") {
                     val resolved=catalog.address.replace("{cc}",command.country.lowercase(Locale.ROOT)).replace("{CC}",command.country)
                     val u=m3uAddress(resolved) ?: continue
                     out[u]=AiSource(command.country,u)
@@ -1300,6 +1462,8 @@ class MainActivity : Activity() {
         url=="https://www.tdtchannels.com/lists/tv.m3u" -> "TDTChannels"
         url=="https://raw.githubusercontent.com/jnk22/kodinerds-iptv/master/iptv/kodi/kodi_tv_main.m3u" -> "Kodinerds"
         url=="https://raw.githubusercontent.com/iptv-com/iptv/main/lists/brazil.m3u" -> "IPTV-COM"
+        url=="https://iptv.coldopen.dev/channels.m3u" -> "ColdOpen"
+        url=="https://m3upt.com/iptv" -> "M3UPT"
         else -> null
     }
     // Exact names already in the permitted-name table only; no new names
@@ -1356,7 +1520,10 @@ class MainActivity : Activity() {
             if(line.startsWith("#EXTINF:",true)) {
                 name=nameAttr.find(line)?.groupValues?.get(1)?.takeIf { it.isNotBlank() } ?: line.substringAfterLast(',').trim()
                 group=groupAttr.find(line)?.groupValues?.get(1).orEmpty()
-                country=detectCountry(line,group,if(source.country=="ALL") "ZZ" else source.country)
+                val countryLine=if(source.url=="https://iptv.coldopen.dev/channels.m3u")
+                    idAttr.replace(line) { match -> match.value.replace(match.groupValues[1],match.groupValues[1].substringBefore('@')) }
+                    else line
+                country=detectCountry(countryLine,group,if(source.country=="ALL") "ZZ" else source.country)
                 blocked=blockedPattern.containsMatchIn(aiNormalize(name+" "+group))
             } else if(line.isNotBlank() && !line.startsWith("#")) {
                 val cleanName=name.replace(Regex("\\s*\\(\\d+p\\)\\s*$"),"").trim()
