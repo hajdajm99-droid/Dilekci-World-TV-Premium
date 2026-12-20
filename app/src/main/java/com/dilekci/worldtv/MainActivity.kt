@@ -553,7 +553,7 @@ class MainActivity : Activity() {
     }
     private fun aiCatalogMenu() {
         val items=aiCatalogs()
-        val labels=listOf("Ülkeye göre değişen M3U adresi ekle","JSON kaynak kataloğu ekle","🌍 Otomatik kamu yayıncısı keşfi")+items.map { "${it.mode} • ${it.address.substringBefore('?')}" }
+        val labels=listOf("Ülkeye göre değişen M3U adresi ekle","JSON kaynak kataloğu ekle","🌍 Otomatik kamu yayıncısı keşfi","📺 Resmî canlı yayınlar (EBS / EBS+)")+items.map { "${it.mode} • ${it.address.substringBefore('?')}" }
         AlertDialog.Builder(this).setTitle("Çoklu kaynak keşfi").setItems(labels.toTypedArray()) { _,i ->
             if(i<2) {
                 if(items.size>=40) { toast("En fazla 40 katalog eklenebilir"); return@setItems }
@@ -568,8 +568,9 @@ class MainActivity : Activity() {
                         else { storeAiCatalogs((items+AiCatalog(if(i==0) "template" else "json",v)).distinct()); toast("Katalog kaydedildi") }
                     }.setNegativeButton("İptal",null).show()
             } else if(i==2) aiPublisherDiscoveryMenu()
+            else if(i==3) showOfficialLiveMenu()
             else AlertDialog.Builder(this).setMessage("Katalog kaldırılsın mı? Mevcut kanallar ve M3U dosyaları korunur.")
-                .setPositiveButton("Kaldır") { _,_ -> storeAiCatalogs(items.filterIndexed { n,_ -> n!=i-3 }) }.setNegativeButton("İptal",null).show()
+                .setPositiveButton("Kaldır") { _,_ -> storeAiCatalogs(items.filterIndexed { n,_ -> n!=i-4 }) }.setNegativeButton("İptal",null).show()
         }.setNeutralButton("Yayıncı rehberleri") { _,_ -> aiPublisherDirectories() }
             .setNegativeButton("Kapat",null).show()
     }
@@ -701,6 +702,87 @@ class MainActivity : Activity() {
         }
         if(scope=="ALL") dialog.setNeutralButton("Sonraki ülkeler") { _,_ -> aiDiscoverPublishers(scope) }
         dialog.show()
+    }
+    // Publisher-provided embedded live players, separate from M3U and ExoPlayer.
+    private var officialLiveDialog:android.app.Dialog?=null
+    private fun showOfficialLiveMenu() {
+        AlertDialog.Builder(this).setTitle("Resmî canlı yayınlar")
+            .setItems(arrayOf("EBS • Avrupa Birliği haberleri","EBS+ • Avrupa Birliği etkinlikleri")) { _,index ->
+                openOfficialLive(index==1)
+            }.setNegativeButton("Geri") { _,_ -> aiCatalogMenu() }.show()
+    }
+    private fun openOfficialLive(plus:Boolean) {
+        officialLiveDialog?.dismiss()
+        val label=if(plus) "EBS+" else "EBS"
+        val address="https://audiovisual.ec.europa.eu/embed/"+(if(plus) "ebsplus" else "ebs")+"?language=INT"
+        val dialog=android.app.Dialog(this,android.R.style.Theme_Material_NoActionBar)
+        val web=try { android.webkit.WebView(this) } catch(e:Exception) {
+            toast("Resmî oynatıcı açılamadı: Android WebView kullanılamıyor."); return
+        }
+        val layout=LinearLayout(this).apply {
+            orientation=LinearLayout.VERTICAL
+            setBackgroundColor(0xFF101827.toInt())
+        }
+        val header=LinearLayout(this).apply {
+            orientation=LinearLayout.HORIZONTAL
+            gravity=Gravity.CENTER_VERTICAL
+            setPadding(dp(12),dp(4),dp(12),dp(4))
+        }
+        val status=TextView(this).apply {
+            text=label+" • Kaynak: Avrupa Birliği / European Commission"
+            setTextColor(android.graphics.Color.WHITE)
+            textSize=16f
+        }
+        val reload=Button(this).apply { text="Yenile"; setOnClickListener { web.loadUrl(address) } }
+        val close=Button(this).apply { text="Kapat"; setOnClickListener { dialog.dismiss() } }
+        header.addView(status,LinearLayout.LayoutParams(0,-2,1f))
+        header.addView(reload,LinearLayout.LayoutParams(-2,-2))
+        header.addView(close,LinearLayout.LayoutParams(-2,-2))
+        layout.addView(header,LinearLayout.LayoutParams(-1,-2))
+        layout.addView(web,LinearLayout.LayoutParams(-1,0,1f))
+        web.settings.apply {
+            javaScriptEnabled=true
+            domStorageEnabled=true
+            allowFileAccess=false
+            allowContentAccess=false
+            javaScriptCanOpenWindowsAutomatically=false
+            setSupportMultipleWindows(false)
+            mixedContentMode=android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            mediaPlaybackRequiresUserGesture=true
+        }
+        android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(web,false)
+        web.isFocusable=true
+        web.isFocusableInTouchMode=true
+        web.webViewClient=object:android.webkit.WebViewClient() {
+            override fun shouldOverrideUrlLoading(view:android.webkit.WebView,request:android.webkit.WebResourceRequest):Boolean {
+                if(!request.isForMainFrame) return false
+                val u=request.url
+                return u.scheme!="https" || u.host!="audiovisual.ec.europa.eu" ||
+                    (u.port!=-1 && u.port!=443) || u.path!=(if(plus) "/embed/ebsplus" else "/embed/ebs")
+            }
+            override fun onReceivedError(view:android.webkit.WebView,request:android.webkit.WebResourceRequest,error:android.webkit.WebResourceError) {
+                if(request.isForMainFrame) status.text=label+" • Bağlantı hatası. Yenile veya Kapat."
+            }
+            override fun onReceivedHttpError(view:android.webkit.WebView,request:android.webkit.WebResourceRequest,errorResponse:android.webkit.WebResourceResponse) {
+                if(request.isForMainFrame) status.text=label+" • HTTP "+errorResponse.statusCode+". Yenile veya Kapat."
+            }
+        }
+        web.setDownloadListener { _,_,_,_,_ -> toast("Bu oynatıcıda dosya indirme kapalı.") }
+        dialog.setContentView(layout)
+        dialog.setCancelable(true)
+        dialog.setOnDismissListener {
+            if(officialLiveDialog===dialog) officialLiveDialog=null
+            web.stopLoading()
+            web.onPause()
+            (web.parent as? ViewGroup)?.removeView(web)
+            web.destroy()
+            if(resumed) scheduleSaver()
+        }
+        officialLiveDialog=dialog
+        dialog.show()
+        dialog.window?.setLayout(-1,-1)
+        web.requestFocus()
+        web.loadUrl(address)
     }
     private fun aiPublisherDirectories() {
         val directories=listOf(
@@ -3418,7 +3500,7 @@ class MainActivity : Activity() {
     override fun onResume() { super.onResume(); resumed=true; scheduleSaver() }
     override fun onWindowFocusChanged(hasFocus:Boolean) { super.onWindowFocusChanged(hasFocus); if(hasFocus) scheduleSaver() else { idleHandler.removeCallbacks(idleTask); dismissSaver() } }
     override fun onUserInteraction() { super.onUserInteraction(); scheduleSaver() }
-    override fun onPause() { resumed=false; dismissStartup(); idleHandler.removeCallbacks(idleTask); dismissSaver(); wakeKey=-1; saveMoviePosition(); super.onPause() }
+    override fun onPause() { resumed=false; officialLiveDialog?.dismiss(); dismissStartup(); idleHandler.removeCallbacks(idleTask); dismissSaver(); wakeKey=-1; saveMoviePosition(); super.onPause() }
     override fun onTrimMemory(level:Int) { super.onTrimMemory(level); if(level>=10) { posterPool.queue.clear(); posterCache.evictAll() } }
     private inner class GlobeArt(private val animated:Boolean):android.graphics.drawable.Drawable() {
         private val paint=android.graphics.Paint(3)
@@ -3486,7 +3568,7 @@ class MainActivity : Activity() {
             if(event.action==KeyEvent.ACTION_DOWN) when(event.keyCode) { KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT -> { side(); return true }; KeyEvent.KEYCODE_BACK -> { if(panel!=null) hideSide() else { closeVideo(); render(); if(homeVisible) { homeGrid?.requestFocus() ?: right?.requestFocus() } else binding.sectionContainer.getChildAt(categories.indexOf(category)+1)?.requestFocus() }; return true } }
         }; return super.dispatchKeyEvent(event)
     }
-    override fun onDestroy() { dismissStartup(); idleHandler.removeCallbacksAndMessages(null); dismissSaver(); cancelSectionQueries(); sectionWorker.shutdownNow(); listWorker.shutdownNow(); trialPrefetchWorker.shutdownNow(); posterPool.shutdownNow(); posterCache.evictAll(); closeVideo(); super.onDestroy() }
+    override fun onDestroy() { officialLiveDialog?.dismiss(); dismissStartup(); idleHandler.removeCallbacksAndMessages(null); dismissSaver(); cancelSectionQueries(); sectionWorker.shutdownNow(); listWorker.shutdownNow(); trialPrefetchWorker.shutdownNow(); posterPool.shutdownNow(); posterCache.evictAll(); closeVideo(); super.onDestroy() }
 
     private val dbHelper by lazy {
         object: android.database.sqlite.SQLiteOpenHelper(this, "dilekci_trial_v2.db", null, 1) {
