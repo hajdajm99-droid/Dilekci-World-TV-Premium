@@ -574,7 +574,88 @@ class MainActivity : Activity() {
             else AlertDialog.Builder(this).setMessage("Katalog kaldırılsın mı? Mevcut kanallar ve M3U dosyaları korunur.")
                 .setPositiveButton("Kaldır") { _,_ -> storeAiCatalogs(items.filterIndexed { n,_ -> n!=i-6 }) }.setNegativeButton("İptal",null).show()
         }.setNeutralButton("Yayıncı rehberleri") { _,_ -> aiPublisherDirectories() }
+            .setPositiveButton("Katalog envanteri") { _,_ -> aiCatalogInventoryMenu() }
             .setNegativeButton("Kapat",null).show()
+    }
+
+    // Metadata-only inventory: no channel URLs, custom addresses, credentials,
+    // network requests, or authorization inferred from a configured catalog.
+    private fun aiCatalogInventoryMenu() {
+        val saved=aiCatalogs()
+        val builtin=listOf("TR","ES","DE","BR").flatMap { aiBuiltInSources(it) }
+            .mapNotNull { aiBuiltInCatalogName(it.url) }.distinct()
+        val rows=JSONArray()
+        val summary=StringBuilder("Yerleşik katalog aileleri: ").append(builtin.size)
+        builtin.forEach { name ->
+            val scope=when(name) {
+                "TDTChannels" -> "ES"
+                "Kodinerds" -> "DE,AT,CH"
+                "IPTV-COM" -> "BR"
+                else -> "ALL"
+            }
+            rows.put(JSONObject().put("name",name).put("scope",scope)
+                .put("state","builtin").put("rights_verified",false))
+            summary.append("\n• ").append(name).append(" (").append(scope).append(")")
+        }
+        val extraSaved=aiExtraCandidates.count { candidate ->
+            saved.any { it.mode=="approved_extra" && it.address==candidate.url }
+        }
+        summary.append("\n\nKayıtlı ek aday: ").append(extraSaved).append("/").append(aiExtraCandidates.size)
+        aiExtraCandidates.forEach { candidate ->
+            val registered=saved.any { it.mode=="approved_extra" && it.address==candidate.url }
+            rows.put(JSONObject().put("name",candidate.name).put("scope",candidate.country)
+                .put("state",if(registered) "registered" else "pending")
+                .put("rights_verified",false))
+            summary.append("\n• ").append(candidate.name).append(if(registered) " (Kayıtlı)" else " (Bekliyor)")
+        }
+        val otherCount=saved.count { entry ->
+            aiExtraCandidates.none { entry.mode=="approved_extra" && entry.address==it.url }
+        }
+        summary.append("\nDiğer kayıtlı kataloglar: ").append(otherCount)
+        summary.append("\n\nSadece envanter. Yayın izni veya oynatma doğrulanmış değildir. Dosya kanal adresi veya anahtar içermez.")
+        val json=JSONObject().put("schema","dilekci.catalog.inventory.v1")
+            .put("application","worldtv").put("catalogs",rows)
+            .put("other_saved_count",otherCount).put("rights_verified",false).toString(2)
+        AlertDialog.Builder(this).setTitle("Ortak katalog envanteri").setMessage(summary.toString())
+            .setNegativeButton("Geri") { _,_ -> aiCatalogMenu() }
+            .setPositiveButton("JSON dışa aktar") { _,_ ->
+                Thread {
+                    val name="Dilekci_WorldTV_Katalog_Envanteri_"+System.currentTimeMillis()+"_"+java.util.UUID.randomUUID().toString().substring(0,8)+".json"
+                    val ok=saveAiCatalogInventory(name,json)
+                    runOnUiThread {
+                        if(!isDestroyed && !isFinishing) {
+                            AlertDialog.Builder(this).setTitle("Katalog envanteri")
+                                .setMessage(if(ok) "İndirilenler/Dilekci_AI/\n"+name+"\n\nYalnızca katalog bilgileri kaydedildi." else "JSON kaydedilemedi. Mevcut kayıtlar değiştirilmedi.")
+                                .setPositiveButton("Tamam") { _,_ -> aiCatalogMenu() }.show()
+                        }
+                    }
+                }.start()
+            }.show()
+    }
+
+    private fun saveAiCatalogInventory(name:String,json:String):Boolean {
+        if(android.os.Build.VERSION.SDK_INT<29) return false
+        val resolver=applicationContext.contentResolver
+        var created:android.net.Uri?=null
+        return try {
+            val values=android.content.ContentValues().apply {
+                put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,name)
+                put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"application/json")
+                put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,android.os.Environment.DIRECTORY_DOWNLOADS+"/Dilekci_AI/")
+                put(android.provider.MediaStore.MediaColumns.IS_PENDING,1)
+            }
+            val collection=android.provider.MediaStore.Downloads.getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val uri=resolver.insert(collection,values) ?: error("Dosya oluşturulamadı")
+            created=uri
+            resolver.openOutputStream(uri,"w")?.bufferedWriter(Charsets.UTF_8)?.use { it.write(json) }
+                ?: error("Dosya açılamadı")
+            val finished=android.content.ContentValues().apply { put(android.provider.MediaStore.MediaColumns.IS_PENDING,0) }
+            check(resolver.update(uri,finished,null,null)==1)
+            true
+        } catch(e:Exception) {
+            created?.let { uri -> runCatching { resolver.delete(uri,null,null) } }
+            false
+        }
     }
     // Review-only catalog suggestions. Inclusion claims are from each
     // catalog publisher; they are not independent rights verification.
