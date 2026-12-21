@@ -580,7 +580,7 @@ class MainActivity : Activity() {
 
     // Metadata-only inventory: no channel URLs, custom addresses, credentials,
     // network requests, or authorization inferred from a configured catalog.
-    private fun aiCatalogInventoryMenu() {
+    private fun aiCatalogInventorySnapshot():Pair<String,String> {
         val saved=aiCatalogs()
         val builtin=listOf("TR","ES","DE","BR").flatMap { aiBuiltInSources(it) }
             .mapNotNull { aiBuiltInCatalogName(it.url) }.distinct()
@@ -616,7 +616,13 @@ class MainActivity : Activity() {
         val json=JSONObject().put("schema","dilekci.catalog.inventory.v1")
             .put("application","worldtv").put("catalogs",rows)
             .put("other_saved_count",otherCount).put("rights_verified",false).toString(2)
-        AlertDialog.Builder(this).setTitle("Ortak katalog envanteri").setMessage(summary.toString())
+        return Pair(summary.toString(),json)
+    }
+
+    private fun aiCatalogInventoryMenu() {
+        val (summary,json)=aiCatalogInventorySnapshot()
+        AlertDialog.Builder(this).setTitle("Ortak katalog envanteri").setMessage(summary)
+            .setNeutralButton("Scanner karşılaştır") { _,_ -> aiScannerCompareMenu() }
             .setNegativeButton("Geri") { _,_ -> aiCatalogMenu() }
             .setPositiveButton("JSON dışa aktar") { _,_ ->
                 Thread {
@@ -631,6 +637,115 @@ class MainActivity : Activity() {
                     }
                 }.start()
             }.show()
+    }
+
+
+    // Local metadata comparison only: never import playlists, addresses or permissions.
+    private val scannerComparisonPrefs get()=getSharedPreferences("catalog_inventory_comparison_v1",MODE_PRIVATE)
+
+    private fun aiScannerCompareMenu() {
+        AlertDialog.Builder(this).setTitle("Scanner envanteri")
+            .setItems(arrayOf("Scanner envanterini karşılaştır","Son kayıtlı karşılaştırma")) { _,i ->
+                if(i==0) pickFile(521)
+                else {
+                    val report=scannerComparisonPrefs.getString("last_report",null)
+                    AlertDialog.Builder(this).setTitle("Kayıtlı karşılaştırma")
+                        .setMessage(report ?: "Henüz kayıtlı karşılaştırma yok.")
+                        .setPositiveButton("Tamam") { _,_ -> aiScannerCompareMenu() }.show()
+                }
+            }.setNegativeButton("Geri") { _,_ -> aiCatalogInventoryMenu() }.show()
+    }
+
+    private data class InventoryEntry(val name:String,val scope:String,val state:String)
+    private fun parseInventory(raw:String,application:String):Map<String,InventoryEntry> {
+        val root=JSONObject(raw)
+        require(root.getString("schema")=="dilekci.catalog.inventory.v1" &&
+            root.getString("application")==application)
+        val rows=root.getJSONArray("catalogs")
+        require(rows.length()<=100)
+        val entries=linkedMapOf<String,InventoryEntry>()
+        for(i in 0 until rows.length()) {
+            val row=rows.getJSONObject(i)
+            val name=row.getString("name").trim()
+            val scope=row.getString("scope")
+            val state=row.getString("state")
+            require(name.matches(Regex("[A-Za-z0-9][A-Za-z0-9 ._-]{0,79}")))
+            require(scope.matches(Regex("ALL|[A-Z]{2}(,[A-Z]{2}){0,30}")))
+            require(state in setOf("builtin","registered","pending"))
+            require(!entries.containsKey(name.lowercase(Locale.ROOT)))
+            entries[name.lowercase(Locale.ROOT)]=InventoryEntry(name,scope,state)
+        }
+        return entries
+    }
+
+    private fun aiScannerInventoryResult(resultCode:Int,data:Intent?) {
+        if(resultCode!=RESULT_OK) { aiScannerCompareMenu(); return }
+        val uri=data?.data ?: return
+        val localJson=aiCatalogInventorySnapshot().second
+        Thread {
+            val report=runCatching {
+                val raw=contentResolver.openInputStream(uri)?.use { input ->
+                    val out=java.io.ByteArrayOutputStream()
+                    val buffer=ByteArray(4096)
+                    while(true) {
+                        val n=input.read(buffer)
+                        if(n<0) break
+                        require(out.size()+n<=65536)
+                        out.write(buffer,0,n)
+                    }
+                    out.toString("UTF-8")
+                } ?: error("Dosya açılamadı")
+                val scannerAll=parseInventory(raw,"scanner")
+                val worldAll=parseInventory(localJson,"worldtv")
+                val scanner=scannerAll.filterValues { it.state!="pending" }
+                val world=worldAll.filterValues { it.state!="pending" }
+                val common=world.keys.intersect(scanner.keys)
+                val onlyWorld=world.keys-scanner.keys
+                val onlyScanner=scanner.keys-world.keys
+                val summary=StringBuilder()
+                summary.append("World TV kayıtlı/yerleşik aile: ").append(world.size)
+                    .append("\nScanner kayıtlı/yerleşik aile: ").append(scanner.size)
+                    .append("\nOrtak aile: ").append(common.size)
+                    .append("\nYalnızca World TV: ").append(onlyWorld.size)
+                    .append("\nYalnızca Scanner: ").append(onlyScanner.size)
+                    .append("\nWorld TV bekleyen aday: ").append(worldAll.size-world.size)
+                    .append("\nScanner bekleyen aday: ").append(scannerAll.size-scanner.size)
+                summary.append("\n\nOrtak aileler:")
+                common.forEach { key ->
+                    val w=world.getValue(key); val a=scanner.getValue(key)
+                    summary.append("\n• ").append(w.name)
+                    if(a.scope!=w.scope) summary.append(" (World TV: ").append(w.scope)
+                        .append("; Scanner: ").append(a.scope).append(")")
+                }
+                if(common.isEmpty()) summary.append("\n• Yok")
+                summary.append("\n\nİnceleme bekleyen yalnızca World TV aileleri:")
+                onlyWorld.forEach { summary.append("\n• ").append(world.getValue(it).name) }
+                if(onlyWorld.isEmpty()) summary.append("\n• Yok")
+                summary.append("\n\nYalnızca Scanner aileleri:")
+                onlyScanner.forEach { summary.append("\n• ").append(scanner.getValue(it).name) }
+                if(onlyScanner.isEmpty()) summary.append("\n• Yok")
+                summary.append("\n\nYalnızca envanter karşılaştırması. Yayın izni veya oynatma doğrulanmadı. Hiçbir kaynak etkinleştirilmedi, kanal kayıtları değiştirilmedi.")
+                summary.toString()
+            }.getOrNull()
+            runOnUiThread {
+                if(!isDestroyed && !isFinishing) {
+                    if(report==null) {
+                        AlertDialog.Builder(this).setTitle("Scanner envanteri")
+                            .setMessage("Dosya okunamadı veya Scanner envanter biçimi geçersiz. Mevcut kayıtlar değiştirilmedi.")
+                            .setPositiveButton("Tamam") { _,_ -> aiScannerCompareMenu() }.show()
+                    } else {
+                        AlertDialog.Builder(this).setTitle("Ortak katalog karşılaştırması")
+                            .setMessage(report)
+                            .setNegativeButton("Kapat") { _,_ -> aiScannerCompareMenu() }
+                            .setPositiveButton("Raporu kaydet") { _,_ ->
+                                val ok=scannerComparisonPrefs.edit().putString("last_report",report).commit()
+                                toast(if(ok) "Karşılaştırma kaydedildi" else "Rapor kaydedilemedi")
+                                aiScannerCompareMenu()
+                            }.show()
+                    }
+                }
+            }
+        }.start()
     }
 
     private fun saveAiCatalogInventory(name:String,json:String):Boolean {
@@ -3791,7 +3906,7 @@ class MainActivity : Activity() {
     }
     private fun pickFile(request:Int=501) { try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="*/*" },request) } catch(e:Exception) { toast("Dosya seçici bulunamadı") } }
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?) {
-        super.onActivityResult(requestCode,resultCode,data); if(requestCode==520) { aiExportResult(resultCode,data); return }; if(requestCode !in 501..512) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy || trialBusy) { toast("Liste yükleniyor"); return }; busy=true
+        super.onActivityResult(requestCode,resultCode,data); if(requestCode==520) { aiExportResult(resultCode,data); return }; if(requestCode==521) { aiScannerInventoryResult(resultCode,data); return }; if(requestCode !in 501..512) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy || trialBusy) { toast("Liste yükleniyor"); return }; busy=true
         val manualCountry=if(requestCode==502) pendingWorldCountry else null; pendingWorldCountry=null
         val progress=importStatus("M3U dosyası yükleniyor...")
         Thread { try { val filename=contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use { c -> if(c.moveToFirst()) c.getString(0) else null } ?: "M3U dosyası"
