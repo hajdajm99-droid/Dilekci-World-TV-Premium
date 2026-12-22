@@ -700,13 +700,15 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle("Scanner envanteri")
             .setItems(arrayOf("Scanner envanterini karşılaştır","Son kayıtlı karşılaştırma",
                 "Ek inceleme envanterini oku","Son ek envanter raporu","Ortak özet dosyasını bağla",
-                "Güncel ortak özeti göster","Ortak özet bağlantısını kaldır")) { _,i ->
+                "Güncel ortak özeti göster","Ortak özet bağlantısını kaldır",
+                "Scanner’dan güncel özeti al (Mi Box)")) { _,i ->
                 if(i==0) pickFile(521)
                 else if(i==2) pickFile(522)
                 else if(i==3) showSavedReviewInventory()
                 else if(i==4) pickSharedReviewSummary()
                 else if(i==5) showCurrentSharedReviewSummary()
                 else if(i==6) disconnectSharedReviewSummary()
+                else if(i==7) requestScannerReviewSummary()
                 else {
                     val report=scannerComparisonPrefs.getString("last_report",null)
                     AlertDialog.Builder(this).setTitle("Kayıtlı karşılaştırma")
@@ -802,7 +804,7 @@ class MainActivity : Activity() {
     private val sharedReviewPrefs get()=getSharedPreferences("shared_review_summary_link_v1",MODE_PRIVATE)
     private var readingSharedReviewSummary=false
 
-    private fun parseSharedReviewSummary(raw:String):String {
+    private fun parseSharedReviewSummary(raw:String,source:String="Ortak dosyadan güncel özet okundu."):String {
         val obj=JSONObject(raw)
         require(obj.length()==8 && obj.optString("schema")=="dilekci.review.summary.v1"
             && obj.opt("rights_verified")==false && obj.opt("content_verified")==false)
@@ -817,7 +819,40 @@ class MainActivity : Activity() {
         require(n[1]+n[2]+n[3]==n[0] && n[4]<=n[0])
         return "Toplam inceleme kaydı: ${n[0]}\nNuvio Plugin: ${n[1]}\nNuvio Addon: ${n[2]}"+
             "\nCloudStream depo: ${n[3]}\nTekrarlanan ad: ${n[4]}"+
-            "\n\nOrtak dosyadan güncel özet okundu. Yalnızca sayısal özet. Yayın izni, içerik uygunluğu veya oynatma doğrulanmadı. Kanal kayıtları ve kaynak ayarları değiştirilmedi."
+            "\n\n"+source+" Yalnızca sayısal özet. Yayın izni, içerik uygunluğu veya oynatma doğrulanmadı. Kanal kayıtları ve kaynak ayarları değiştirilmedi."
+    }
+
+    // Explicit local activity result; no file picker, network or channel data.
+    private fun requestScannerReviewSummary() {
+        if(readingSharedReviewSummary) return
+        try {
+            val request=Intent("com.dilekci.scanner.ai.pro.READ_REVIEW_SUMMARY").apply {
+                setClassName("com.dilekci.scanner.ai.pro",
+                    "com.dilekci.scanner.ai.pro.ReviewSummaryShareActivity")
+            }
+            startActivityForResult(request,524)
+        } catch(e:Exception) {
+            AlertDialog.Builder(this).setTitle("Scanner ortak inceleme özeti")
+                .setMessage("Scanner paylaşım ekranı açılamadı. Uyumlu Scanner sürümünün bu cihazda kurulu olduğunu kontrol edin. Yerel kayıtlar korundu.")
+                .setPositiveButton("Tamam") { _,_ -> aiScannerCompareMenu() }.show()
+        }
+    }
+
+    private fun scannerDirectSummaryResult(resultCode:Int,data:Intent?) {
+        if(isFinishing || isDestroyed) return
+        if(resultCode!=RESULT_OK) {
+            aiScannerCompareMenu()
+            return
+        }
+        val report=runCatching {
+            val raw=data?.getStringExtra("com.dilekci.scanner.ai.pro.REVIEW_SUMMARY_JSON")
+                ?: error("Özet alınamadı")
+            require(raw.length<=4096 && raw.toByteArray(Charsets.UTF_8).size<=4096)
+            parseSharedReviewSummary(raw,"Scanner’dan güncel sayısal özet alındı.")
+        }.getOrNull()
+        AlertDialog.Builder(this).setTitle("Scanner ortak inceleme özeti")
+            .setMessage(report ?: "Geçersiz ortak özet. Yerel rapor ve kanal kayıtları korundu.")
+            .setPositiveButton("Tamam") { _,_ -> aiScannerCompareMenu() }.show()
     }
 
     private fun pickSharedReviewSummary() {
@@ -4222,7 +4257,7 @@ class MainActivity : Activity() {
     }
     private fun pickFile(request:Int=501) { try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="*/*" },request) } catch(e:Exception) { toast("Dosya seçici bulunamadı") } }
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?) {
-        super.onActivityResult(requestCode,resultCode,data); if(requestCode==520) { aiExportResult(resultCode,data); return }; if(requestCode==521) { aiScannerInventoryResult(resultCode,data); return }; if(requestCode==522) { reviewInventoryResult(resultCode,data); return }; if(requestCode==523) { sharedReviewSummaryResult(resultCode,data); return }; if(requestCode !in 501..512) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy || trialBusy) { toast("Liste yükleniyor"); return }; busy=true
+        super.onActivityResult(requestCode,resultCode,data); if(requestCode==520) { aiExportResult(resultCode,data); return }; if(requestCode==521) { aiScannerInventoryResult(resultCode,data); return }; if(requestCode==522) { reviewInventoryResult(resultCode,data); return }; if(requestCode==523) { sharedReviewSummaryResult(resultCode,data); return }; if(requestCode==524) { scannerDirectSummaryResult(resultCode,data); return }; if(requestCode !in 501..512) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy || trialBusy) { toast("Liste yükleniyor"); return }; busy=true
         val manualCountry=if(requestCode==502) pendingWorldCountry else null; pendingWorldCountry=null
         val progress=importStatus("M3U dosyası yükleniyor...")
         Thread { try { val filename=contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use { c -> if(c.moveToFirst()) c.getString(0) else null } ?: "M3U dosyası"
