@@ -183,6 +183,10 @@ class MainActivity : Activity() {
     private var importedIptvCount = 0
     private var trialQuery = ""
     private var trialCountry = "ALL"
+    private var iptvTrialCountry = "ALL"
+    // Unknown country codes are grouped visually without altering stored metadata.
+    private fun iptvTrialCountryFilter(query:String):String? =
+        iptvTrialCountry.takeIf { query.isBlank() && it!="ALL" }
     private fun worldTrialCount(signal:android.os.CancellationSignal?=null): Int = db.rawQuery("SELECT (SELECT count(*) FROM ch WHERE bucket=?)+(SELECT count(*) FROM ch AS c WHERE c.bucket='cache' AND NOT EXISTS (SELECT 1 FROM ch AS w WHERE w.bucket='world' AND w.url=c.url))",arrayOf("world"),signal).use { it.moveToFirst(); it.getInt(0) }
     private fun searchTrial() {
         val e=input(if(isVod()) "${vodName()} adı" else "Kanal adı"); e.setText(trialQuery)
@@ -231,7 +235,9 @@ class MainActivity : Activity() {
         Source.values().filter { it!=Source.LEGACY }.forEach { lists.getValue(it).addAll(read("iptv_saved",it.key,"IPTV")) }
         loadConnections()
         migrateDb("world", "ZZ")
-        trials.addAll(read("world_trial_cache","channels","ZZ")); syncCache()
+        trials.addAll(read("world_trial_cache","channels","ZZ"))
+        // Avoid rewriting an unchanged cache on every cold start.
+        if(!cacheMatches(trials)) syncCache()
         migrateDb("iptv", "IPTV"); refreshDb()
         loadFiles()
         source=connections.firstOrNull()?.source ?: Source.FILE
@@ -246,7 +252,7 @@ class MainActivity : Activity() {
     }
     private fun text(s:String)=TextView(this).apply { text=s; textSize=19f; setTextColor(-1); setPadding(dp(8),dp(8),dp(8),dp(8)) }
     private fun item(s:String,size:Float=19f,action:()->Unit)=text(s).apply { textSize=size; isFocusable=true; isClickable=true; setBackgroundResource(R.drawable.nav_item_background); setOnClickListener { action() } }
-    private fun select(c:String) { leaveHome(); closeVideo(); category=c; trialQuery=""; movieGroup=null; sportGroup=null; newsGroup=null; favoriteGroup=null; turkeyGroup=null; if(c==trial) trialCountry="ALL"; render(c==iptv && source==Source.FILE && selectedFile==null); if(c==trial && !trialRefreshed && !busy) loadTrials() }
+    private fun select(c:String) { leaveHome(); closeVideo(); category=c; trialQuery=""; movieGroup=null; sportGroup=null; newsGroup=null; favoriteGroup=null; turkeyGroup=null; if(c==trial) trialCountry="ALL"; if(c==iptvTrial) iptvTrialCountry="ALL"; render(c==iptv && source==Source.FILE && selectedFile==null); if(c==trial && !trialRefreshed && !busy) loadTrials() }
     private data class SectionMeta(val count:Int=0,val groups:List<String> = emptyList(),val title:String?=null,val defaultIptv:Boolean=false,val countryLabels:Map<String,String> = emptyMap())
     private val sectionWorker=java.util.concurrent.ThreadPoolExecutor(1,1,0L,java.util.concurrent.TimeUnit.MILLISECONDS,java.util.concurrent.ArrayBlockingQueue<Runnable>(1),java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy())
     private var sectionRequest=0L
@@ -282,6 +288,10 @@ class MainActivity : Activity() {
         adjustTouchColumns(row)
         left.action("📁 Yönetim",17f) { openManagementFolder() }
         left.action(if(isVod()) "🔍 ${vodName()} ara" else if(category==favorites) "🔍 Favori ara" else "🔍 Kanal ara",16f) { searchTrial() }
+        val countryTarget=category
+        if(supportsCountryReview(countryTarget)) {
+            left.action("🌍 Ülke Bulma (Otomatik / Onaylı)",16f) { confirmAutoCountry(countryTarget) }
+        }
         left.refresh()
         val section=category
         val loading=text("Bölüm hazırlanıyor…")
@@ -297,6 +307,8 @@ class MainActivity : Activity() {
         if(section==iptv) rememberIptvSelection()
         val signal=android.os.CancellationSignal(); sectionSignal=signal
         sectionWorker.execute {
+            // Give the UI thread priority while the TV menu metadata is prepared.
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT + 1) }
             val result=runCatching {
                 signal.throwIfCanceled()
                 val collator=Collator.getInstance(tr)
@@ -315,7 +327,21 @@ class MainActivity : Activity() {
                     }
                     world -> SectionMeta(worldSnapshot.size,countryOrder(worldSnapshot.map { it.country }.distinct()))
                     trial -> { val cs=countryOrder(dbCountries(signal)); SectionMeta(worldTrialCount(signal),cs,countryLabels=cs.associateWith { "${flag(it)} ${countryName(it)}" }) }
-                    iptvTrial -> SectionMeta(bucketCount("iptv",signal))
+                    iptvTrial -> {
+                        val counts=linkedMapOf<String,Int>()
+                        db.rawQuery("SELECT country,count(*) FROM ch WHERE bucket=? GROUP BY country",arrayOf("iptv"),signal).use { c ->
+                            while(c.moveToNext()) {
+                                signal.throwIfCanceled()
+                                val code=c.getString(0).let { if(it in codes) it else "ZZ" }
+                                counts[code]=(counts[code] ?: 0)+c.getInt(1)
+                            }
+                        }
+                        val countries=countryOrder(counts.keys.filter { it!="ZZ" })+
+                            (if("ZZ" in counts) listOf("ZZ") else emptyList())
+                        SectionMeta(counts.values.sum(),countries,countryLabels=countries.associateWith {
+                            "${flag(it)} ${countryName(it)} (${counts[it] ?: 0})"
+                        })
+                    }
                     favorites,sports,turkey,news -> SectionMeta(bucketCount(bucket!!,signal),groupsOf(bucket!!))
                     else -> SectionMeta(if(bucket!=null) bucketCount(bucket,signal) else 0)
                 }
@@ -374,13 +400,19 @@ class MainActivity : Activity() {
     }
     private fun renderSectionMeta(left:SectionMenu,meta:SectionMeta) {
         if(category==iptvTrial) {
-            binding.contentDescription.text="${meta.count} kanal • Kaydetmek için OK uzun basın"
+            binding.contentDescription.text="${meta.count} kanal • ${meta.groups.count { it!="ZZ" }} ülke • Kaydetmek için OK uzun basın"
             left.action("🤖 Yapay zekâ ile kanal ara",16f) { aiCommandMenu() }
             left.action("AI arama sonucu",16f) { aiShowResult() }
             left.action("PocketPal AI bağlantısı",16f) { aiSettings() }
             left.action("AI arama kaynakları",16f) { aiSourceMenu() }
             left.action("Çoklu katalog ve ülke şablonları",16f) { aiCatalogMenu() }
             left.action("Web kaynak keşfi",16f) { aiWebSettings() }
+            left.action("Tüm Kanallar",16f) { iptvTrialCountry="ALL"; trialQuery=""; renderRight() }
+            left.heading("ÜLKELER")
+            if(iptvTrialCountry!="ALL" && iptvTrialCountry !in meta.groups) iptvTrialCountry="ALL"
+            left.entries(meta.groups,label={ c -> meta.countryLabels[c] ?: countryName(c) }) { c ->
+                iptvTrialCountry=c; trialQuery=""; renderRight()
+            }
 
         } else if(category==iptv) {
             binding.contentTitle.text=meta.title ?: "IPTV"
@@ -2364,7 +2396,7 @@ class MainActivity : Activity() {
             trial -> { extras.add("Kanal gönder" to { chooseWorldSend() }); extras.add("Tüm deneme listesini kaydet" to { chooseWorldDestination(null) }); extras.add("Ayarlar" to { select(settings) }) }
         }
         val options=(listOf("M3U URL ile yükleme", "M3U dosyadan yükleme", "Kanal silme", "Kanal taşıma", "İsim değiştirme")+extras.map { it.first }).toMutableList()
-        val hasAutoCountry=target==world || target==trial
+        val hasAutoCountry=supportsCountryReview(target)
         if(hasAutoCountry) options.add(2,"Ülke Bulma (Otomatik / Onaylı)")
         AlertDialog.Builder(this).setTitle("$target • Yönetim")
             .setItems(options.toTypedArray()) { _,selected ->
@@ -2409,10 +2441,17 @@ class MainActivity : Activity() {
                 }
             }.setNegativeButton("Kapat",null).show()
     }
-    // Only reclassify records without a recognized ISO country code.
+    // Automatic mode only reclassifies records without a recognized ISO country code.
     // Never delete, merge, rename, or move a record between storage buckets.
+    private fun supportsCountryReview(target:String)=target==world || target==trial || target==iptvTrial
+    private fun countryReviewBucket(target:String):String=when(target) {
+        trial -> "world"
+        iptvTrial -> "iptv"
+        else -> error("Invalid country review section")
+    }
     private fun confirmAutoCountry(target:String) {
-        if(busy || trialBusy || (target!=world && target!=trial)) return
+        if(!supportsCountryReview(target)) return
+        if(busy || trialBusy) { toast("Liste işlemi devam ediyor"); return }
         AlertDialog.Builder(this).setTitle("$target • Ülke Bulma")
             .setItems(arrayOf("Tam Otomatik Ülke Bulma","Onaylı Ülke Bulma (Tek Tek)")) { _,i ->
                 if(i==0) {
@@ -2434,7 +2473,7 @@ class MainActivity : Activity() {
     }
     private val reviewCountryCodes by lazy { Collator.getInstance(tr).let { collator -> codes.sortedWith { a,b -> collator.compare(countryName(a),countryName(b)) } } }
     private fun startCountryReview(target:String,all:Boolean) {
-        if(busy || trialBusy || (target!=world && target!=trial)) return
+        if(busy || trialBusy || !supportsCountryReview(target)) return
         busy=true
         val original=if(target==world) channels.toList() else emptyList<Channel>()
         val progress=importStatus("Ülke önerileri hazırlanıyor...")
@@ -2447,7 +2486,7 @@ class MainActivity : Activity() {
                     rows.add(ReviewCountry(key,name,country,if(proposed in codes) proposed else if(country in codes) country else "ZZ"))
                 }
                 if(target==world) original.forEachIndexed { i,c -> add(i.toLong(),c.name,c.country,c.group) }
-                else db.rawQuery("SELECT id,name,country,grp FROM ch WHERE bucket='world' ORDER BY id",null).use { cursor ->
+                else db.rawQuery("SELECT id,name,country,grp FROM ch WHERE bucket=? ORDER BY id",arrayOf(countryReviewBucket(target))).use { cursor ->
                     while(cursor.moveToNext()) add(cursor.getLong(0),cursor.getString(1),cursor.getString(2),cursor.getString(3))
                 }
                 CountryReview(target,original,rows)
@@ -2522,10 +2561,10 @@ class MainActivity : Activity() {
                     val database=db
                     database.beginTransactionNonExclusive()
                     try {
-                        database.compileStatement("UPDATE ch SET country=? WHERE bucket='world' AND id=? AND country=?").use { stmt ->
+                        database.compileStatement("UPDATE ch SET country=? WHERE bucket=? AND id=? AND country=?").use { stmt ->
                             for(row in review.rows) {
                                 val code=changes[row.key] ?: continue
-                                stmt.clearBindings(); stmt.bindString(1,code); stmt.bindLong(2,row.key); stmt.bindString(3,row.country)
+                                stmt.clearBindings(); stmt.bindString(1,code); stmt.bindString(2,countryReviewBucket(review.target)); stmt.bindLong(3,row.key); stmt.bindString(4,row.country)
                                 check(stmt.executeUpdateDelete()==1)
                             }
                         }
@@ -2547,7 +2586,7 @@ class MainActivity : Activity() {
     }
     private data class CountryScanResult(val scanned:Int,val missing:Int,val changed:Int)
     private fun autoCountry(target:String) {
-        if(busy || trialBusy || (target!=world && target!=trial)) { toast("Liste işlemi devam ediyor"); return }
+        if(busy || trialBusy || !supportsCountryReview(target)) { toast("Liste işlemi devam ediyor"); return }
         busy=true
         val original=if(target==world) channels.toList() else emptyList<Channel>()
         val progress=importStatus("$target • Ülkeler inceleniyor...")
@@ -2578,7 +2617,7 @@ class MainActivity : Activity() {
                         next=updated
                     }
                     CountryScanResult(scanned,missing,changed)
-                } else classifyTrialCountries { scanned,changed -> report(scanned,changed) }
+                } else classifyTrialCountries(countryReviewBucket(target)) { scanned,changed -> report(scanned,changed) }
                 "${result.scanned} kanal incelendi • ${result.changed} ülke bulundu • ${result.missing-result.changed} belirlenemedi"
             } catch(ex:Exception) { "Ülke belirleme tamamlanamadı; kayıtlarınızı kontrol edin" }
             runOnUiThread {
@@ -2592,18 +2631,19 @@ class MainActivity : Activity() {
             }
         }.start()
     }
-    private fun classifyTrialCountries(report:(Int,Int)->Unit):CountryScanResult {
-        // The trial cache is an independently refreshed, pre-classified source.
-        // User-imported trial channels live in 'world'; leave other buckets alone.
+    private fun classifyTrialCountries(bucket:String,report:(Int,Int)->Unit):CountryScanResult {
+        // Change only country metadata in the selected trial bucket.
+        // The independently refreshed cache and all other buckets remain untouched.
+        require(bucket=="world" || bucket=="iptv")
         val database=db
         var scanned=0; var missing=0; var changed=0; var lastId=0L
         database.beginTransactionNonExclusive()
         try {
-            database.compileStatement("UPDATE ch SET country=? WHERE bucket='world' AND id=? AND country=?").use { update ->
+            database.compileStatement("UPDATE ch SET country=? WHERE bucket=? AND id=? AND country=?").use { update ->
                 while(true) {
                     val batch=mutableListOf<Triple<Long,String,String>>()
                     val groups=mutableListOf<String>()
-                    database.rawQuery("SELECT id,name,country,grp FROM ch WHERE bucket='world' AND id>? ORDER BY id LIMIT 512",arrayOf(lastId.toString())).use { cursor ->
+                    database.rawQuery("SELECT id,name,country,grp FROM ch WHERE bucket=? AND id>? ORDER BY id LIMIT 512",arrayOf(bucket,lastId.toString())).use { cursor ->
                         while(cursor.moveToNext()) {
                             batch.add(Triple(cursor.getLong(0),cursor.getString(1),cursor.getString(2)))
                             groups.add(cursor.getString(3))
@@ -2618,7 +2658,8 @@ class MainActivity : Activity() {
                             val detected=detectStoredCountry(name,groups[index],"ZZ")
                             if(detected in codes) {
                                 update.clearBindings()
-                                update.bindString(1,detected); update.bindLong(2,id); update.bindString(3,country)
+                                update.bindString(1,detected); update.bindString(2,bucket)
+                                update.bindLong(3,id); update.bindString(4,country)
                                 check(update.executeUpdateDelete()==1)
                                 changed++
                             }
@@ -3016,7 +3057,11 @@ class MainActivity : Activity() {
             iptv -> namedBucket() ?: if(isPermanentIptv()) "saved_iptv" else null
             else -> permanentBuckets[section]
         }
-        val countryFilter=if(section==trial && query.isBlank() && trialCountry!="ALL") trialCountry else null
+        val countryFilter=when {
+            section==iptvTrial -> iptvTrialCountryFilter(query)
+            section==trial && query.isBlank() && trialCountry!="ALL" -> trialCountry
+            else -> null
+        }
         val groupFilter=when(section) { cinema,series,docs->movieGroup; sports->sportGroup; turkey->turkeyGroup; news->newsGroup; favorites->favoriteGroup; else->null }
         listWorker.queue.clear()
         val memoryList=if(bucket==null) {
@@ -3027,6 +3072,8 @@ class MainActivity : Activity() {
         val loading=text("Kanal listesi hazırlanıyor…")
         r.addView(loading)
         listWorker.execute {
+            // Keep input and rendering responsive during large list preparation.
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT + 1) }
             val result=runCatching {
                 signal.throwIfCanceled()
                 if(bucket!=null) dbList(bucket,query,countryFilter,section==trial,groupFilter,signal,preloadForTv=tvNavigation).also {
@@ -3053,7 +3100,9 @@ class MainActivity : Activity() {
         }
     }
     private fun renderRight() {
-        val r=right ?: return; posterPool.queue.clear(); r.removeAllViews(); if(isVod()) { renderMovies(r); return }; r.addView(text(if(category==iptvTrial || (category==trial && trialQuery.isNotBlank())) "DENEME KANALLARI" else if(category==turkey) turkeyGroup ?: "TÜM TÜRKİYE KANALLARI" else if(category==news) newsGroup ?: "TÜM HABER KANALLARI" else if(category==sports) sportGroup ?: "TÜM SPOR KANALLARI" else if(category==iptv || category in permanentBuckets) "KANAL LİSTESİ" else if(category==trial) { if(trialCountry=="ALL") "Tüm Kanallar" else countryName(trialCountry) } else if(category==world && trialQuery.isNotBlank()) "ARAMA SONUÇLARI" else countryName(country)))
+        val r=right ?: return; posterPool.queue.clear(); r.removeAllViews(); if(isVod()) { renderMovies(r); return }; r.addView(text(if(category==iptvTrial) {
+            when { trialQuery.isNotBlank() -> "ARAMA SONUÇLARI"; iptvTrialCountry=="ALL" -> "DENEME KANALLARI"; else -> countryName(iptvTrialCountry) }
+        } else if(category==trial && trialQuery.isNotBlank()) "DENEME KANALLARI" else if(category==turkey) turkeyGroup ?: "TÜM TÜRKİYE KANALLARI" else if(category==news) newsGroup ?: "TÜM HABER KANALLARI" else if(category==sports) sportGroup ?: "TÜM SPOR KANALLARI" else if(category==iptv || category in permanentBuckets) "KANAL LİSTESİ" else if(category==trial) { if(trialCountry=="ALL") "Tüm Kanallar" else countryName(trialCountry) } else if(category==world && trialQuery.isNotBlank()) "ARAMA SONUÇLARI" else countryName(country)))
         prepareVisibleList(r) { a ->
             if(a.isEmpty()) r.addView(text("Henüz kanal bulunamadı."))
             else { val list=channelList(a) { openVideo(it,a) }; if((category==trial || tvNavigation) && a !is TvVisibleSnapshot) prefetchTrialPages(list,a); r.addView(list,LinearLayout.LayoutParams(-1,0,1f)) }
@@ -4397,6 +4446,7 @@ class MainActivity : Activity() {
         private val flags=listOf("TR","DE","FR","GB","US","CA","JP","BR","AU","IN","KR","IT","ES","ZA").map { flag(it) }
         private val start=android.os.SystemClock.uptimeMillis()
         private val frame=Runnable { invalidateSelf() }
+        private val globeClip=android.graphics.Path()
         override fun draw(c:android.graphics.Canvas) {
             val w=bounds.width().toFloat(); val h=bounds.height().toFloat(); if(w<=0 || h<=0) return
             c.save(); c.translate(bounds.left.toFloat(),bounds.top.toFloat())
@@ -4404,7 +4454,7 @@ class MainActivity : Activity() {
             val x=if(animated) w*.5f else w*.73f; val y=h*.47f; val r=minOf(w,h)*.29f
             val angle=if(animated) ((android.os.SystemClock.uptimeMillis()-start)%60000L)/60000.0*2*Math.PI else 0.6
             paint.style=android.graphics.Paint.Style.FILL; paint.color=if(animated) 0xFF164568.toInt() else 0xFF15263A.toInt(); c.drawCircle(x,y,r,paint)
-            c.save(); val clip=android.graphics.Path().apply { addCircle(x,y,r,android.graphics.Path.Direction.CW) }; c.clipPath(clip)
+            c.save(); globeClip.rewind(); globeClip.addCircle(x,y,r,android.graphics.Path.Direction.CW); c.clipPath(globeClip)
             paint.color=if(animated) 0xFF58A9C5.toInt() else 0xFF20394B.toInt(); paint.style=android.graphics.Paint.Style.STROKE; paint.strokeWidth=maxOf(1f,r*.009f)
             for(j in -2..2) { val yy=y+j*r/3; c.drawOval(x-r,yy-r*.13f,x+r,yy+r*.13f,paint) }
             for(j in 0..5) { val k=kotlin.math.abs(kotlin.math.cos(angle+j*Math.PI/6)).toFloat(); c.drawOval(x-r*k,y-r,x+r*k,y+r,paint) }
@@ -4517,7 +4567,13 @@ class MainActivity : Activity() {
     private fun dbList(bucket:String,query:String="",countryFilter:String?=null,includeCache:Boolean=false,groupFilter:String?=null,signal:android.os.CancellationSignal?=null,preloadForTv:Boolean=false):List<Channel> {
         val args=mutableListOf(bucket)
         var where=if(includeCache) "(bucket=? OR (bucket='cache' AND NOT EXISTS (SELECT 1 FROM ch AS w WHERE w.bucket='world' AND w.url=ch.url)))" else "bucket=?"
-        if(countryFilter!=null) { where+=" AND country=?"; args.add(countryFilter) }
+        if(countryFilter!=null) {
+            if(bucket=="iptv" && countryFilter=="ZZ") {
+                val knownCodes=codes.sorted()
+                where+=" AND country NOT IN ("+knownCodes.joinToString(",") { "?" }+")"
+                args.addAll(knownCodes)
+            } else { where+=" AND country=?"; args.add(countryFilter) }
+        }
         if(groupFilter!=null) { where+=" AND ${savedGroupExpression(bucket)}=?"; args.add(groupFilter) }
         if(query.isNotBlank()) { where+=" AND instr(lower(name),lower(?))>0"; args.add(query) }
         val order=if(bucket=="iptv" && db.rawQuery("SELECT 1 FROM iptv_order LIMIT 1",null,signal).use { it.moveToFirst() }) trialOrder else if((bucket.startsWith("saved_") || bucket.startsWith("named_iptv_")) && db.rawQuery("SELECT 1 FROM category_order LIMIT 1",null,signal).use { it.moveToFirst() }) categoryOrder else if(includeCache) categoryOrder else "id"
