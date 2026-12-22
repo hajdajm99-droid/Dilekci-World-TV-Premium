@@ -3105,7 +3105,18 @@ class MainActivity : Activity() {
         } else if(category==trial && trialQuery.isNotBlank()) "DENEME KANALLARI" else if(category==turkey) turkeyGroup ?: "TÜM TÜRKİYE KANALLARI" else if(category==news) newsGroup ?: "TÜM HABER KANALLARI" else if(category==sports) sportGroup ?: "TÜM SPOR KANALLARI" else if(category==iptv || category in permanentBuckets) "KANAL LİSTESİ" else if(category==trial) { if(trialCountry=="ALL") "Tüm Kanallar" else countryName(trialCountry) } else if(category==world && trialQuery.isNotBlank()) "ARAMA SONUÇLARI" else countryName(country)))
         prepareVisibleList(r) { a ->
             if(a.isEmpty()) r.addView(text("Henüz kanal bulunamadı."))
-            else { val list=channelList(a) { openVideo(it,a) }; if((category==trial || tvNavigation) && a !is TvVisibleSnapshot) prefetchTrialPages(list,a); r.addView(list,LinearLayout.LayoutParams(-1,0,1f)) }
+            else {
+                val origin=category
+                val selectedCode=when(origin) { trial->trialCountry; iptvTrial->iptvTrialCountry; else->"ALL" }
+                if((origin==trial || origin==iptvTrial) && trialQuery.isBlank() && selectedCode in codes) {
+                    r.addView(item("${countryName(selectedCode)} • Tümünü Dünya TV'ye aktar (${a.size})",16f) {
+                        confirmTrialCountryTransfer(origin,selectedCode,a.size)
+                    },LinearLayout.LayoutParams(-1,-2))
+                }
+                val list=channelList(a) { openVideo(it,a) }
+                if((category==trial || tvNavigation) && a !is TvVisibleSnapshot) prefetchTrialPages(list,a)
+                r.addView(list,LinearLayout.LayoutParams(-1,0,1f))
+            }
         }
     }
     private fun renderMovies(r:LinearLayout) {
@@ -3766,6 +3777,69 @@ class MainActivity : Activity() {
             runOnUiThread {
                 busy=false
                 if(!isDestroyed && !isFinishing) { progress.dismiss(); toast(message); if(category==sports) sportGroup=null; if(category==news) newsGroup=null; if(category==favorites) favoriteGroup=null; if(category==turkey) turkeyGroup=null; if(screen==null) render() }
+            }
+        }.start()
+    }
+    // Local transfer of the selected country only; never fetch or activate a new source.
+    private fun confirmTrialCountryTransfer(origin:String,code:String,expected:Int) {
+        if(origin!=trial && origin!=iptvTrial) return
+        if(busy || trialBusy) { toast("Liste işlemi devam ediyor"); return }
+        if(category!=origin || code !in codes || expected<=0 || trialQuery.isNotBlank() ||
+            code!=(if(origin==trial) trialCountry else iptvTrialCountry)) return
+        val label=countryName(code)
+        AlertDialog.Builder(this).setTitle("$label • Toplu ülke aktarımı")
+            .setMessage("$origin: $expected kanal kaydı. Yalnızca bu ülkenin izinli, yaşa uygun ve HTTPS yayın kayıtları Dünya TV → $label klasörüne kopyalanacaktır. Var olan kanallar ve deneme listesi korunur. Bu işlem yayınların çalıştığını veya izin durumunu doğrulamaz. Listedeki tüm yayınların kullanımına yetkiniz olduğunu doğruluyor musunuz?")
+            .setPositiveButton("Onayla ve aktar") { _,_ ->
+                transferTrialCountry(origin,code,expected)
+            }.setNegativeButton("İptal",null).show()
+    }
+    private fun transferTrialCountry(origin:String,code:String,expected:Int) {
+        if(origin!=trial && origin!=iptvTrial) return
+        if(busy || trialBusy) { toast("Liste işlemi devam ediyor"); return }
+        if(category!=origin || code !in codes || expected<=0 || trialQuery.isNotBlank() ||
+            code!=(if(origin==trial) trialCountry else iptvTrialCountry)) return
+        busy=true
+        val old=channels.toList()
+        val label=countryName(code)
+        val progress=importStatus("$label kayıtları aktarılıyor...")
+        Thread {
+            var next:List<Channel>?=null
+            val message=try {
+                val candidates=dbList(if(origin==trial) "world" else "iptv",countryFilter=code,includeCache=origin==trial)
+                if(candidates.size!=expected) {
+                    "Ülke listesi değişti. Yeniden seçip onaylayın."
+                } else {
+                    val result=old.toMutableList()
+                    val urls=old.mapTo(HashSet<String>()) { it.url }
+                    val names=old.mapTo(HashSet<Pair<String,String>>()) { it.country to it.name.lowercase(Locale.ROOT) }
+                    var skipped=0; var duplicates=0
+                    for(c in candidates) {
+                        val key=c.country to c.name.lowercase(Locale.ROOT)
+                        if(c.country!=code || !c.url.startsWith("https://")) { skipped++; continue }
+                        if(c.url in urls || key in names) { duplicates++; continue }
+                        result.add(c); urls.add(c.url); names.add(key)
+                        if(result.size>150000) throw ListLimit()
+                    }
+                    val added=result.size-old.size
+                    if(added>0) {
+                        check(write("world_management_v1","channels",result))
+                        next=result
+                    }
+                    "$label: $added yeni kayıt • $duplicates tekrar • $skipped uygun değil"
+                }
+            } catch(ex:Exception) { "Aktarım tamamlanamadı; mevcut kayıtları kontrol edin." }
+            runOnUiThread {
+                next?.let { channels.clear(); channels.addAll(it); saved.clear(); saved.addAll(it) }
+                busy=false
+                if(!isDestroyed && !isFinishing) {
+                    progress.dismiss()
+                    if(category==origin && screen==null && !homeVisible &&
+                        code==(if(origin==trial) trialCountry else iptvTrialCountry) && trialQuery.isBlank()) {
+                        if(next!=null) { country=code; select(world) } else renderRight()
+                        AlertDialog.Builder(this).setTitle("Toplu aktarım sonucu").setMessage(message)
+                            .setPositiveButton("Tamam",null).show()
+                    } else toast(message)
+                }
             }
         }.start()
     }
