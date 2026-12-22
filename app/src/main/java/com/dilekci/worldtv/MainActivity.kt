@@ -23,6 +23,51 @@ class MainActivity : Activity() {
     private var homeGrid: GridView? = null
     private var homeMenuOpen = false
     private fun menuView(): View = binding.root.getChildAt(0)
+    // Touch-only presentation; Android TV and devices without a touchscreen
+    // keep the original layout and DPAD behavior.
+    private val touchDevice:Boolean by lazy {
+        packageManager.hasSystemFeature("android.hardware.touchscreen") &&
+            (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK) !=
+                android.content.res.Configuration.UI_MODE_TYPE_TELEVISION
+    }
+    private fun compactTouch()=touchDevice && resources.configuration.screenWidthDp in 1..719
+
+    private fun configureTouchNavigation() {
+        if(!touchDevice) return
+        binding.primaryAction.apply {
+            text="☰ Bölümler"
+            minHeight=dp(48)
+            visibility=View.VISIBLE
+            setOnClickListener { showTouchSections() }
+        }
+    }
+
+    private fun showTouchSections() {
+        val options=listOf("🏠 Ana Ekran")+categories
+        AlertDialog.Builder(this).setTitle("Bölümler")
+            .setItems(options.toTypedArray()) { _,i ->
+                if(i==0) showHome() else select(categories[i-1])
+            }.setNegativeButton("Kapat",null).show()
+    }
+
+    private fun adjustTouchColumns(row:LinearLayout) {
+        if(!touchDevice || homeVisible || row.childCount!=2) return
+        val compact=compactTouch()
+        row.orientation=if(compact) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        for(i in 0..1) {
+            val weight=if(i==0) 1f else 1.5f
+            row.getChildAt(i).layoutParams=if(compact)
+                LinearLayout.LayoutParams(-1,0,weight)
+            else LinearLayout.LayoutParams(0,-1,weight)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig:android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if(!touchDevice || !::binding.isInitialized) return
+        if(!homeVisible) menuView().visibility=if(compactTouch()) View.GONE else View.VISIBLE
+        content?.let { adjustTouchColumns(it) }
+    }
     private fun showHome() {
         closeVideo()
         category=cinema; movieGroup=null; trialQuery=""
@@ -35,7 +80,7 @@ class MainActivity : Activity() {
     }
     private fun leaveHome() {
         homeVisible=false; homeMenuOpen=false; homeGrid=null
-        menuView().visibility=View.VISIBLE
+        menuView().visibility=if(compactTouch()) View.GONE else View.VISIBLE
         binding.sectionTitle.visibility=View.VISIBLE
         binding.contentTitle.visibility=View.VISIBLE
         binding.contentDescription.visibility=View.VISIBLE
@@ -188,6 +233,7 @@ class MainActivity : Activity() {
         binding.sectionContainer.removeAllViews(); binding.primaryAction.visibility=View.GONE; binding.secondaryAction.visibility=View.GONE
         categories.forEach { c -> binding.sectionContainer.addView(item(c,17f) { select(c) }) }
         binding.sectionContainer.addView(item("🏠 Ana Ekran",17f) { showHome() },0)
+        configureTouchNavigation()
         showHome()
         binding.root.background=GlobeArt(false)
         if(state==null) showStartup()
@@ -227,6 +273,7 @@ class MainActivity : Activity() {
         val left=SectionMenu(); val r=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
         row.addView(left,LinearLayout.LayoutParams(0,-1,1f))
         row.addView(r,LinearLayout.LayoutParams(0,-1,1.5f)); right=r
+        adjustTouchColumns(row)
         left.action("📁 Yönetim",17f) { openManagementFolder() }
         left.action(if(isVod()) "🔍 ${vodName()} ara" else if(category==favorites) "🔍 Favori ara" else "🔍 Kanal ara",16f) { searchTrial() }
         left.refresh()
@@ -2762,9 +2809,11 @@ class MainActivity : Activity() {
     }
     private fun showMovieList(r:LinearLayout,a:List<Channel>) {
         if(!homeVisible) r.addView(text("${when(category) { series->"DİZİLER"; docs->"BELGESELLER"; else->"FİLMLER" }} • ${a.size}"))
-        if(a.isEmpty()) { homeGrid=null; r.addView(text("Henüz film yok. Sol ok ile Sinema bölümünü açıp izinli film listenizi ekleyin.")); return }
+        if(a.isEmpty()) { homeGrid=null; r.addView(text(if(touchDevice) "Henüz film yok. Bölümler düğmesiyle Sinema bölümünü açabilirsiniz." else "Henüz film yok. Sol ok ile Sinema bölümünü açıp izinli film listenizi ekleyin.")); return }
         val grid=GridView(this).apply {
-            numColumns=if(homeVisible) 6 else 3; horizontalSpacing=dp(8); verticalSpacing=dp(8); stretchMode=GridView.STRETCH_COLUMN_WIDTH
+            numColumns=if(touchDevice) GridView.AUTO_FIT else if(homeVisible) 6 else 3
+            if(touchDevice) columnWidth=dp(140)
+            horizontalSpacing=dp(8); verticalSpacing=dp(8); stretchMode=GridView.STRETCH_COLUMN_WIDTH
             adapter=object:BaseAdapter() {
                 override fun getCount()=a.size
                 override fun getItem(position:Int)=a[position]
@@ -3036,6 +3085,7 @@ class MainActivity : Activity() {
         binding.contentTitle.text="DİLEKÇİ WORLD TV PREMIUM"; binding.contentDescription.text="Uygulama ve sistem bilgi merkezi"
         val l=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }; val r=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
         row.addView(ScrollView(this).apply { addView(l) },LinearLayout.LayoutParams(0,-1,1f)); row.addView(ScrollView(this).apply { addView(r) },LinearLayout.LayoutParams(0,-1,1.5f))
+        adjustTouchColumns(row)
         l.addView(item("Sistem bilgileri",17f) { showSystemInfo(r) })
         l.addView(item("Bilgileri yenile",16f) { showSystemInfo(r) })
         l.addView(item("IPTV liste yönetimi",16f) { showSettingsLists(r) })
@@ -3172,6 +3222,46 @@ class MainActivity : Activity() {
         if(p.playWhenReady) { p.pause(); showPlaybackOverlay("⏸","Duraklatıldı") }
         else { p.play(); showPlaybackOverlay("▶","Oynatılıyor") }
     }
+    private fun addTouchPlaybackControls(frame:FrameLayout,p:ExoPlayer,vod:Boolean) {
+        if(!touchDevice) return
+        val buttons=LinearLayout(this).apply {
+            orientation=LinearLayout.HORIZONTAL
+            setPadding(dp(4),0,dp(4),0)
+            setBackgroundColor(0xD9101827.toInt())
+        }
+        fun control(label:String,action:()->Unit) {
+            buttons.addView(Button(this).apply {
+                text=label
+                minHeight=dp(48)
+                setAllCaps(false)
+                setOnClickListener { if(player===p && screen===frame) action() }
+            },LinearLayout.LayoutParams(-2,-2))
+        }
+        control("Geri") {
+            if(panel!=null) hideSide()
+            else { closeVideo(); render() }
+        }
+        control("Oynat / Duraklat") { togglePlayback(p) }
+        if(!vod) control("Liste") { if(panel==null) side() else hideSide() }
+        control("Kaydet") { saveTrial() }
+        val scroll=HorizontalScrollView(this).apply {
+            isFillViewport=false
+            isHorizontalScrollBarEnabled=true
+            addView(buttons,FrameLayout.LayoutParams(-2,-2))
+        }
+        frame.addView(scroll,FrameLayout.LayoutParams(-1,-2,Gravity.TOP))
+        // A separate handle restores the controls after a tap on the hide button.
+        val show=Button(this).apply {
+            text="Kontroller"
+            minHeight=dp(48)
+            setAllCaps(false)
+            visibility=View.GONE
+            setOnClickListener { scroll.visibility=View.VISIBLE; visibility=View.GONE }
+        }
+        frame.addView(show,FrameLayout.LayoutParams(-2,-2,Gravity.TOP or Gravity.END))
+        control("Gizle") { scroll.visibility=View.GONE; show.visibility=View.VISIBLE }
+    }
+
     private fun openVideo(i:Int,displayed:List<Channel>) {
         if(category==trial && cacheSyncing) { toast("Deneme listesi güncelleniyor"); return }
         val a=displayed; if(i !in a.indices) return; closeVideo(); playing=a
@@ -3207,7 +3297,7 @@ class MainActivity : Activity() {
                 } else toast("Yayın açılamadı")
             }
         })
-        play(i); f.requestFocus()
+        play(i); addTouchPlaybackControls(f,p,vod); f.requestFocus()
     }
     private fun play(i:Int) {
         val c=playing.getOrNull(i) ?: return
@@ -3220,7 +3310,12 @@ class MainActivity : Activity() {
     private fun side() {
         val f=screen ?: return; if(panel!=null) return; hidePlaybackOverlay()
         val p=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setBackgroundColor(0xEE192638.toInt()); setPadding(dp(8),dp(12),dp(8),dp(12)) }; panel=p
-        f.addView(p,FrameLayout.LayoutParams(dp(300),-1,Gravity.START)); p.addView(text(if(category==iptv && source==Source.FILE) namedTitle() ?: files.firstOrNull { it.id==selectedFile }?.name ?: "KANALLAR" else if(category==iptv) connections.firstOrNull { it.id==selectedConnection }?.name ?: source.title else "KANALLAR"))
+        val panelWidth=if(touchDevice) minOf(dp(300),(resources.displayMetrics.widthPixels*0.85f).toInt().coerceAtLeast(1)) else dp(300)
+        f.addView(p,FrameLayout.LayoutParams(panelWidth,-1,Gravity.START)); p.addView(text(if(category==iptv && source==Source.FILE) namedTitle() ?: files.firstOrNull { it.id==selectedFile }?.name ?: "KANALLAR" else if(category==iptv) connections.firstOrNull { it.id==selectedConnection }?.name ?: source.title else "KANALLAR"))
+        if(touchDevice) p.addView(Button(this).apply {
+            text="Listeyi kapat"; setAllCaps(false); minHeight=dp(48)
+            setOnClickListener { hideSide() }
+        },LinearLayout.LayoutParams(-1,-2))
         val lv=channelList(playing) { i->play(i) }; p.addView(lv,LinearLayout.LayoutParams(-1,0,1f)); lv.requestFocus(); lv.setSelection(current)
     }
     private fun hideSide() { panel?.let { (it.parent as? FrameLayout)?.removeView(it) }; panel=null; screen?.requestFocus() }
