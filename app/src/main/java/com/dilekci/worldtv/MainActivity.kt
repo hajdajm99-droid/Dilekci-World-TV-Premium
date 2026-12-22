@@ -31,6 +31,12 @@ class MainActivity : Activity() {
                 android.content.res.Configuration.UI_MODE_TYPE_TELEVISION
     }
     private fun compactTouch()=touchDevice && resources.configuration.screenWidthDp in 1..719
+    // Only TV navigation uses the bounded background snapshot.
+    private val tvNavigation:Boolean by lazy {
+        (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK) ==
+            android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
+            (!touchDevice && packageManager.hasSystemFeature("android.software.leanback"))
+    }
 
     private fun configureTouchNavigation() {
         if(!touchDevice) return
@@ -2782,7 +2788,15 @@ class MainActivity : Activity() {
         listWorker.execute {
             val result=runCatching {
                 signal.throwIfCanceled()
-                if(bucket!=null) dbList(bucket,query,countryFilter,section==trial,groupFilter,signal).also { signal.throwIfCanceled(); if(it.isNotEmpty()) { it[0]; if(section==trial) for(i in 32 until minOf(it.size,128) step 32) { signal.throwIfCanceled(); it[i] } } }
+                if(bucket!=null) dbList(bucket,query,countryFilter,section==trial,groupFilter,signal,preloadForTv=tvNavigation).also {
+                    signal.throwIfCanceled()
+                    if(it.isNotEmpty() && it !is TvVisibleSnapshot) {
+                        it[0]
+                        if(section==trial || tvNavigation) for(i in 32 until minOf(it.size,128) step 32) {
+                            signal.throwIfCanceled(); it[i]
+                        }
+                    }
+                }
                 else when(section) {
                     world -> memoryList.filter { if(query.isBlank()) it.country==selectedCountry else it.name.contains(query,true) }
                     iptv -> if(selectedGroup=="Tüm Kanallar" && query.isBlank()) memoryList else memoryList.filter { (selectedGroup=="Tüm Kanallar" || it.group==selectedGroup) && it.name.contains(query,true) }
@@ -2801,7 +2815,7 @@ class MainActivity : Activity() {
         val r=right ?: return; posterPool.queue.clear(); r.removeAllViews(); if(isVod()) { renderMovies(r); return }; r.addView(text(if(category==iptvTrial || (category==trial && trialQuery.isNotBlank())) "DENEME KANALLARI" else if(category==turkey) turkeyGroup ?: "TÜM TÜRKİYE KANALLARI" else if(category==news) newsGroup ?: "TÜM HABER KANALLARI" else if(category==sports) sportGroup ?: "TÜM SPOR KANALLARI" else if(category==iptv || category in permanentBuckets) "KANAL LİSTESİ" else if(category==trial) { if(trialCountry=="ALL") "Tüm Kanallar" else countryName(trialCountry) } else if(category==world && trialQuery.isNotBlank()) "ARAMA SONUÇLARI" else countryName(country)))
         prepareVisibleList(r) { a ->
             if(a.isEmpty()) r.addView(text("Henüz kanal bulunamadı."))
-            else { val list=channelList(a) { openVideo(it,a) }; if(category==trial) prefetchTrialPages(list,a); r.addView(list,LinearLayout.LayoutParams(-1,0,1f)) }
+            else { val list=channelList(a) { openVideo(it,a) }; if((category==trial || tvNavigation) && a !is TvVisibleSnapshot) prefetchTrialPages(list,a); r.addView(list,LinearLayout.LayoutParams(-1,0,1f)) }
         }
     }
     private fun renderMovies(r:LinearLayout) {
@@ -2868,6 +2882,7 @@ class MainActivity : Activity() {
         val target=java.lang.ref.WeakReference(img)
         posterPool.execute {
             try {
+                if(tvNavigation) runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
                 if(generation!=listRequest || target.get()==null || Thread.currentThread().isInterrupted) return@execute
                 val u=db.rawQuery("SELECT image FROM $table WHERE url=?",arrayOf(filmUrl)).use { if(it.moveToFirst()) it.getString(0) else null }
                 if(u==null || !u.startsWith("https://")) return@execute
@@ -4255,7 +4270,10 @@ class MainActivity : Activity() {
     private fun clearDb(bucket:String):Boolean = try { db.delete("ch","bucket=?",arrayOf(bucket)); true } catch(e:Exception) { toast("Liste silinemedi"); false }
     private fun refreshDb() { importedIptvCount=bucketCount("iptv") }
     private fun dbCountries(signal:android.os.CancellationSignal?=null):List<String> = db.rawQuery("SELECT DISTINCT country FROM ch WHERE bucket IN ('world','cache')",null,signal).use { c -> val out=mutableListOf<String>(); while(c.moveToNext()) out.add(c.getString(0)); out }
-    private fun dbList(bucket:String,query:String="",countryFilter:String?=null,includeCache:Boolean=false,groupFilter:String?=null,signal:android.os.CancellationSignal?=null):List<Channel> {
+    // Read only; bounded, ordered snapshot of the currently displayed TV list.
+    // The existing SQLite paging remains the fallback and is unchanged on mobile.
+    private class TvVisibleSnapshot(rows:List<Channel>):List<Channel> by rows
+    private fun dbList(bucket:String,query:String="",countryFilter:String?=null,includeCache:Boolean=false,groupFilter:String?=null,signal:android.os.CancellationSignal?=null,preloadForTv:Boolean=false):List<Channel> {
         val args=mutableListOf(bucket)
         var where=if(includeCache) "(bucket=? OR (bucket='cache' AND NOT EXISTS (SELECT 1 FROM ch AS w WHERE w.bucket='world' AND w.url=ch.url)))" else "bucket=?"
         if(countryFilter!=null) { where+=" AND country=?"; args.add(countryFilter) }
@@ -4263,6 +4281,29 @@ class MainActivity : Activity() {
         if(query.isNotBlank()) { where+=" AND instr(lower(name),lower(?))>0"; args.add(query) }
         val order=if(bucket=="iptv" && db.rawQuery("SELECT 1 FROM iptv_order LIMIT 1",null,signal).use { it.moveToFirst() }) trialOrder else if((bucket.startsWith("saved_") || bucket.startsWith("named_iptv_")) && db.rawQuery("SELECT 1 FROM category_order LIMIT 1",null,signal).use { it.moveToFirst() }) categoryOrder else if(includeCache) categoryOrder else "id"
         val sql=if(includeCache) "SELECT ch.id FROM ch LEFT JOIN category_order co ON co.channel_id=ch.id WHERE $where ORDER BY CASE WHEN co.rank IS NULL THEN 1 ELSE 0 END, co.rank, ch.id" else "SELECT id FROM ch WHERE $where ORDER BY $order"
+        if(preloadForTv && android.os.Looper.myLooper()!=android.os.Looper.getMainLooper()) {
+            val maxRows=20000
+            val maxChars=8000000L
+            val columns="ch.name,ch.url,ch.country,ch.hls,ch.grp"
+            val snapshotSql=if(includeCache) sql.replaceFirst("SELECT ch.id FROM ch","SELECT $columns FROM ch")
+                else sql.replaceFirst("SELECT id FROM ch","SELECT $columns FROM ch")
+            val snapshot=db.rawQuery("$snapshotSql LIMIT ${maxRows+1}",args.toTypedArray(),signal).use { c ->
+                val rows=ArrayList<Channel>()
+                var chars=0L
+                var tooLarge=false
+                while(c.moveToNext()) {
+                    if(rows.size%128==0) signal?.throwIfCanceled()
+                    if(rows.size>=maxRows) { tooLarge=true; break }
+                    val item=Channel(c.getString(0),c.getString(1),c.getString(2),c.getInt(3)!=0,c.getString(4))
+                    chars+=item.name.length.toLong()+item.url.length+item.country.length+item.group.length
+                    if(chars>maxChars) { tooLarge=true; break }
+                    rows.add(item)
+                }
+                if(tooLarge) null else TvVisibleSnapshot(rows)
+            }
+            signal?.throwIfCanceled()
+            if(snapshot!=null) return snapshot
+        }
         val ids=db.rawQuery(sql,args.toTypedArray(),signal).use { c -> LongArray(c.count).also { a -> var i=0; while(c.moveToNext()) { if(i%256==0) signal?.throwIfCanceled(); a[i++]=c.getLong(0) } } }
         return object:AbstractList<Channel>() {
             override val size:Int get()=ids.size
