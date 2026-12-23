@@ -2449,13 +2449,15 @@ class MainActivity : Activity() {
         CINEMA("Sinema","saved_movies","film"),
         SERIES("Dizi","saved_series","dizi"),
         DOCS("Belgesel","saved_docs","belgesel"),
-        NEWS("Haber","saved_news","haber")
+        NEWS("Haber","saved_news","haber"),
+        SPORTS("Spor","saved_sports","spor")
     }
     private val trialCategoryWords=mapOf(
         TrialCategoryKind.CINEMA to setOf("sinema","cinema","kino","film","filmler","films","movie","movies","cine","peliculas","spielfilm"),
         TrialCategoryKind.SERIES to setOf("dizi","diziler","series","serien","telenovela","telenovelas"),
         TrialCategoryKind.DOCS to setOf("belgesel","belgeseller","documentary","documentaries","documentaire","documentaires","doku","dokus","dokumentation","documental","documentales"),
-        TrialCategoryKind.NEWS to setOf("haber","haberler","news","nachrichten","noticias","notizie","nouvelles","nieuws")
+        TrialCategoryKind.NEWS to setOf("haber","haberler","news","nachrichten","noticias","notizie","nouvelles","nieuws"),
+        TrialCategoryKind.SPORTS to setOf("spor","sport","sports","sportif","deporte","deportes","calcio","futbol","football","soccer","basketbol","basketball","tenis","tennis","volleyball","voleybol","hockey")
     )
     private val trialCategoryTokens=Regex("[^a-z0-9]+")
     private val trialCategoryBlocked=Regex("""(?:18\s*\+|\b(?:xxx|adult|adults|adultos|adultes|porn|porno|pornography|erotik|erotic|yetiskin|erwachsene|nsfw)\b)""",RegexOption.IGNORE_CASE)
