@@ -2395,6 +2395,9 @@ class MainActivity : Activity() {
             cinema,series,docs -> extras.add("${vodName()} adresini değiştir" to { chooseMovieEdit() })
             trial -> { extras.add("Kanal gönder" to { chooseWorldSend() }); extras.add("Tüm deneme listesini kaydet" to { chooseWorldDestination(null) }); extras.add("Ayarlar" to { select(settings) }) }
         }
+        if(target==trial || target==iptvTrial) {
+            extras.add(0,"Otomatik Kategori Bulma" to { chooseTrialCategoryScan(target) })
+        }
         val options=(listOf("M3U URL ile yükleme", "M3U dosyadan yükleme", "Kanal silme", "Kanal taşıma", "İsim değiştirme")+extras.map { it.first }).toMutableList()
         val hasAutoCountry=supportsCountryReview(target)
         if(hasAutoCountry) options.add(2,"Ülke Bulma (Otomatik / Onaylı)")
@@ -2440,6 +2443,153 @@ class MainActivity : Activity() {
                     4 -> if(target==world || target==trial) pickManagedCountry(target==trial) { c -> pickManagedChannel(target==trial,c,false,true) } else chooseRename()
                 }
             }.setNegativeButton("Kapat",null).show()
+    }
+    // Metadata-only category review. Does not change the trial database or contact sources.
+    private enum class TrialCategoryKind(val title:String,val bucket:String,val key:String) {
+        CINEMA("Sinema","saved_movies","film"),
+        SERIES("Dizi","saved_series","dizi"),
+        DOCS("Belgesel","saved_docs","belgesel"),
+        NEWS("Haber","saved_news","haber")
+    }
+    private val trialCategoryWords=mapOf(
+        TrialCategoryKind.CINEMA to setOf("sinema","cinema","kino","film","filmler","films","movie","movies","cine","peliculas","spielfilm"),
+        TrialCategoryKind.SERIES to setOf("dizi","diziler","series","serien","telenovela","telenovelas"),
+        TrialCategoryKind.DOCS to setOf("belgesel","belgeseller","documentary","documentaries","documentaire","documentaires","doku","dokus","dokumentation","documental","documentales"),
+        TrialCategoryKind.NEWS to setOf("haber","haberler","news","nachrichten","noticias","notizie","nouvelles","nieuws")
+    )
+    private val trialCategoryTokens=Regex("[^a-z0-9]+")
+    private val trialCategoryBlocked=Regex("""(?:18\s*\+|\b(?:xxx|adult|adults|adultos|adultes|porn|porno|pornography|erotik|erotic|yetiskin|erwachsene|nsfw)\b)""",RegexOption.IGNORE_CASE)
+    private fun trialCategoryKind(c:Channel):TrialCategoryKind? {
+        val name=aiNormalize(c.name)
+        val group=aiNormalize(c.group)
+        if(trialCategoryBlocked.containsMatchIn(name+" "+group)) return null
+        if(!c.url.startsWith("https://")) return null
+        val tokens=trialCategoryTokens.split(name+" "+group).toSet()
+        val matches=TrialCategoryKind.values().filter { k -> trialCategoryWords.getValue(k).any { it in tokens } }.toMutableSet()
+        val known=aiPublicCategory(c.country,c.name)
+        if(known!=null) {
+            val knownKind=TrialCategoryKind.values().firstOrNull { it.key==known } ?: return null
+            matches.add(knownKind)
+        }
+        return matches.singleOrNull()
+    }
+    private fun chooseTrialCategoryScan(origin:String) {
+        if((origin!=trial && origin!=iptvTrial) || category!=origin) return
+        if(busy || trialBusy) { toast("Liste işlemi devam ediyor"); return }
+        val kinds=TrialCategoryKind.values()
+        val labels=kinds.map { "${it.title} kanallarını bul" }+"Tüm kategorileri otomatik belirle"
+        AlertDialog.Builder(this).setTitle("Otomatik Kategori Bulma")
+            .setItems(labels.toTypedArray()) { _,i -> scanTrialCategories(origin,kinds.getOrNull(i)) }
+            .setNegativeButton("İptal",null).show()
+    }
+    private fun scanTrialCategories(origin:String,only:TrialCategoryKind?) {
+        if((origin!=trial && origin!=iptvTrial) || category!=origin) return
+        if(busy || trialBusy) { toast("Liste işlemi devam ediyor"); return }
+        busy=true
+        val progress=importStatus("Kayıtlı kanalların kategori bilgileri inceleniyor...")
+        Thread {
+            val found=TrialCategoryKind.values().toList().associateWith { mutableListOf<Channel>() }
+            var scanned=0; var unclassified=0
+            val ok=runCatching {
+                val where=if(origin==trial) "(bucket='world' OR (bucket='cache' AND NOT EXISTS (SELECT 1 FROM ch AS w WHERE w.bucket='world' AND w.url=ch.url)))" else "bucket='iptv'"
+                db.rawQuery("SELECT name,url,country,hls,grp FROM ch WHERE $where ORDER BY id",null).use { cursor ->
+                    while(cursor.moveToNext()) {
+                        val c=Channel(cursor.getString(0),cursor.getString(1),cursor.getString(2),cursor.getInt(3)!=0,cursor.getString(4))
+                        scanned++
+                        val k=trialCategoryKind(c)
+                        if(k==null) unclassified++ else if(only==null || only==k) found.getValue(k).add(c)
+                    }
+                }
+            }.isSuccess
+            runOnUiThread {
+                busy=false
+                if(!isDestroyed && !isFinishing) {
+                    progress.dismiss()
+                    if(category==origin && screen==null && !homeVisible) {
+                        if(!ok) toast("Kategori incelemesi tamamlanamadı")
+                        else if(only!=null) showTrialCategoryRecords(origin,only,found.getValue(only),null)
+                        else showTrialCategorySummary(origin,found,scanned,unclassified)
+                    } else toast(if(ok) "Kategori incelemesi tamamlandı" else "Kategori incelemesi başarısız")
+                }
+            }
+        }.start()
+    }
+    private fun showTrialCategorySummary(origin:String,found:Map<TrialCategoryKind,List<Channel>>,scanned:Int,unclassified:Int) {
+        if(category!=origin || isDestroyed || isFinishing) return
+        val kinds=TrialCategoryKind.values()
+        val labels=kinds.map { "${it.title}: ${found.getValue(it).size} kanal" }
+        AlertDialog.Builder(this).setTitle("Kategori sonucu • $scanned incelendi / $unclassified eşleşmedi")
+            .setItems(labels.toTypedArray()) { _,i ->
+                val k=kinds[i]
+                showTrialCategoryRecords(origin,k,found.getValue(k)) { showTrialCategorySummary(origin,found,scanned,unclassified) }
+            }.setNegativeButton("Kapat",null).show()
+    }
+    private fun showTrialCategoryRecords(origin:String,kind:TrialCategoryKind,items:List<Channel>,back:(()->Unit)?) {
+        if(category!=origin || isDestroyed || isFinishing) return
+        if(items.isEmpty()) {
+            AlertDialog.Builder(this).setTitle(kind.title).setMessage("Bu kategoride belirgin bir eşleşme bulunamadı. Deneme kayıtları değişmedi.")
+                .setPositiveButton("Tamam") { _,_ -> back?.invoke() }.show()
+            return
+        }
+        val box=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
+        box.addView(text("Tek kanal için listede OK • Tüm kategori için Tümünü kaydet").apply { textSize=15f })
+        val dialog=AlertDialog.Builder(this).setTitle("${kind.title} • ${items.size} kanal")
+            .setView(box)
+            .setNeutralButton("Tümünü kaydet",null)
+            .setNegativeButton(if(back==null) "Kapat" else "Geri") { _,_ -> back?.invoke() }
+            .create()
+        val lv=channelList(items) { i ->
+            dialog.dismiss()
+            confirmTrialCategorySave(origin,kind,listOf(items[i])) { showTrialCategoryRecords(origin,kind,items,back) }
+        }
+        box.addView(lv,LinearLayout.LayoutParams(-1,dp(280)))
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+            dialog.dismiss()
+            confirmTrialCategorySave(origin,kind,items) { showTrialCategoryRecords(origin,kind,items,back) }
+        }
+        lv.requestFocus()
+    }
+    private fun confirmTrialCategorySave(origin:String,kind:TrialCategoryKind,items:List<Channel>,after:()->Unit) {
+        if(category!=origin || busy || trialBusy || items.isEmpty()) return
+        val description=if(items.size==1) items.first().name else "${items.size} kanal"
+        AlertDialog.Builder(this).setTitle("${kind.title} • Kaydetme onayı")
+            .setMessage("$description ilgili ana kategoriye kopyalansın mı? Yalnızca kullanım izniniz olan, yaşa uygun HTTPS yayınları kaydedin. Ad ve kategori eşleşmesi izin, içerik uygunluğu veya oynatma doğrulaması değildir. Orijinal deneme kayıtları korunur.")
+            .setPositiveButton("Onayla ve kaydet") { _,_ -> saveTrialCategoryRecords(origin,kind,items,after) }
+            .setNegativeButton("İptal") { _,_ -> after() }
+            .setOnCancelListener { after() }.show()
+    }
+    private fun saveTrialCategoryRecords(origin:String,kind:TrialCategoryKind,items:List<Channel>,after:()->Unit) {
+        if((origin!=trial && origin!=iptvTrial) || category!=origin || busy || trialBusy || items.isEmpty()) return
+        busy=true
+        val progress=importStatus("${kind.title} kayıtları kaydediliyor...")
+        Thread {
+            val message=try {
+                val database=db
+                var added=0; var duplicate=0; var skipped=0
+                database.beginTransactionNonExclusive()
+                try {
+                    val before=bucketCount(kind.bucket)
+                    for(c in items) {
+                        if(trialCategoryKind(c)!=kind) { skipped++; continue }
+                        if(insertDb(kind.bucket,c)) added++ else duplicate++
+                        if(before+added>150000) throw ListLimit()
+                    }
+                    database.setTransactionSuccessful()
+                } finally { database.endTransaction() }
+                "$added yeni kayıt • $duplicate tekrar • $skipped uygun değil"
+            } catch(ex:Exception) { "Kaydetme başarısız; eski kayıtlar korunuyor." }
+            runOnUiThread {
+                busy=false
+                if(!isDestroyed && !isFinishing) {
+                    progress.dismiss()
+                    if(category==origin && screen==null && !homeVisible) {
+                        AlertDialog.Builder(this).setTitle("${kind.title} • Kayıt sonucu").setMessage(message)
+                            .setPositiveButton("Tamam") { _,_ -> after() }.setOnCancelListener { after() }.show()
+                    } else toast(message)
+                }
+            }
+        }.start()
     }
     // Automatic mode only reclassifies records without a recognized ISO country code.
     // Never delete, merge, rename, or move a record between storage buckets.
