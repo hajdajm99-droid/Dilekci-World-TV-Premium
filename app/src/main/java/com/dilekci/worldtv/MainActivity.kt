@@ -404,6 +404,7 @@ class MainActivity : Activity() {
             left.action("🤖 Yapay zekâ ile kanal ara",16f) { aiCommandMenu() }
             left.action("AI arama sonucu",16f) { aiShowResult() }
             left.action("PocketPal AI bağlantısı",16f) { aiSettings() }
+            left.action("PocketPal bağlantı testi",16f) { pocketConnectionTest() }
             left.action("AI arama kaynakları",16f) { aiSourceMenu() }
             left.action("Çoklu katalog ve ülke şablonları",16f) { aiCatalogMenu() }
             left.action("Web kaynak keşfi",16f) { aiWebSettings() }
@@ -1768,9 +1769,12 @@ class MainActivity : Activity() {
     }
     // Only the local PocketPal connection uses these timeouts; existing playlist clients are unchanged.
     private val pocketClient by lazy { aiClient.newBuilder()
+        .proxy(java.net.Proxy.NO_PROXY)
         .connectTimeout(10,java.util.concurrent.TimeUnit.SECONDS)
         .readTimeout(120,java.util.concurrent.TimeUnit.SECONDS)
         .callTimeout(130,java.util.concurrent.TimeUnit.SECONDS).build() }
+    private class PocketPhaseFailure(val phase:String,cause:Exception):java.io.IOException(cause)
+    private fun <T> pocketPhase(phase:String, action:()->T):T = try { action() } catch(e:Exception) { throw PocketPhaseFailure(phase,e) }
     private class PocketModelMissing:java.io.IOException()
     private class PocketReplyInvalid:java.io.IOException()
     private class PocketAmbiguousCountry:java.io.IOException()
@@ -1846,6 +1850,7 @@ class MainActivity : Activity() {
         }
     }
     private fun pocketErrorMessage(error:Throwable?):String = when(error) {
+        is PocketPhaseFailure -> error.phase+": "+pocketErrorMessage(error.cause)
         is PocketSecretUnavailable -> "Kayıtlı API anahtarı okunamadı. PocketPal bağlantı ayarından yeniden girin."
         is PocketModelMissing -> "Sunucuya ulaşıldı ancak kullanılabilir model bulunamadı. Tablette Qwen modelini etkinleştirin."
         is PocketAmbiguousCountry -> "Komutta birden fazla ülke bulundu. Bir seferde tek ülke belirtin."
@@ -1879,14 +1884,14 @@ class MainActivity : Activity() {
         val explicitCountry=if(global) "ALL" else explicitCountries.firstOrNull()
         val explicitGroups=aiExplicitGroups(command)
         val messages=JSONArray()
-            .put(JSONObject().put("role","system").put("content","Interpret TV search. Return only JSON with fields country (ISO alpha-2 country explicitly requested) and categories (array). Do not guess Turkey from Turkish language. Categories: yerel, ulusal, belgesel, film, dizi, çocuk, spor, haber. If all requested return all eight. Never return addresses or URLs."))
+            .put(JSONObject().put("role","system").put("content","Return only JSON: {\"country\":\"DE\",\"categories\":[\"haber\"]} (example only). Use requested ISO alpha-2 country, never infer from language. Categories: yerel, ulusal, belgesel, film, dizi, çocuk, spor, haber. All means all eight. No URLs."))
             .put(JSONObject().put("role","user").put("content",command))
-        val model=pocketModel(endpoint,key)
-        val payload=JSONObject().put("messages",messages).put("temperature",0).put("max_tokens",256).put("stream",false)
+        val model=pocketPhase("Model listesi") { pocketModel(endpoint,key) }
+        val payload=JSONObject().put("messages",messages).put("temperature",0).put("max_tokens",96).put("stream",false)
         if(model!=null) payload.put("model",model)
         val media="application/json; charset=utf-8".toMediaType()
         val builder=pocketRequest(endpoint,key).post(payload.toString().toRequestBody(media))
-        val raw=pocketClient.newCall(builder.build()).execute().use { aiReadBody(it,256*1024) }
+        val raw=pocketPhase("Komut yanıtı") { pocketClient.newCall(builder.build()).execute().use { aiReadBody(it,256*1024) } }
         val content=JSONObject(raw).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
         val from=content.indexOf('{'); val until=content.lastIndexOf('}')
         val parsed=if(from>=0 && until>from) runCatching { JSONObject(content.substring(from,until+1)) }.getOrNull() else null
@@ -1898,6 +1903,38 @@ class MainActivity : Activity() {
         val groups=explicitGroups ?: modelGroups
         if(groups.isEmpty()) throw PocketReplyInvalid()
         return AiCommand(country,groups)
+    }
+    private fun pocketConnectionTest() {
+        if(aiBusy) { toast("AI işlemi devam ediyor"); return }
+        val endpoint=aiEndpoint(aiPrefs.getString("endpoint", "").orEmpty())
+        if(endpoint==null) { aiSettings(); return }
+        aiBusy=true
+        val progress=importStatus("PocketPal kısa model testi…")
+        Thread {
+            val started=android.os.SystemClock.elapsedRealtime()
+            val result=runCatching {
+                val key=pocketReadSecret(endpoint)
+                val model=pocketPhase("Model listesi") { pocketModel(endpoint,key) } ?: throw PocketModelMissing()
+                val messages=JSONArray()
+                    .put(JSONObject().put("role","system").put("content","Identify the country in the user text. Return only its ISO 3166-1 alpha-2 code, or UNKNOWN. Example: Meksika -> MX."))
+                    .put(JSONObject().put("role","user").put("content","Meksika"))
+                val payload=JSONObject().put("model",model).put("messages",messages).put("temperature",0).put("max_tokens",12).put("stream",false)
+                val request=pocketRequest(endpoint,key).post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).build()
+                val raw=pocketPhase("Kısa model yanıtı") { pocketClient.newCall(request).execute().use { aiReadBody(it,256*1024) } }
+                val code=JSONObject(raw).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content").trim().uppercase(Locale.ROOT)
+                if(code=="MX") "AI bağlantısı başarılı. Model testi: MX." else "Model yanıt verdi ancak beklenen ülke kodu alınamadı."
+            }
+            val elapsed=(android.os.SystemClock.elapsedRealtime()-started)/1000.0
+            runOnUiThread {
+                aiBusy=false
+                if(!isDestroyed && !isFinishing) {
+                    progress.dismiss()
+                    AlertDialog.Builder(this).setTitle("PocketPal bağlantı testi")
+                        .setMessage((result.getOrNull() ?: pocketErrorMessage(result.exceptionOrNull()))+"\nSüre: "+String.format(Locale.ROOT,"%.1f",elapsed)+" sn")
+                        .setPositiveButton("Tamam",null).show()
+                }
+            }
+        }.start()
     }
     private fun aiCommandMenu() {
         if(aiBusy) { toast("AI araması devam ediyor"); return }
