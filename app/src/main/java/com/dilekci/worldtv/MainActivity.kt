@@ -1875,6 +1875,29 @@ class MainActivity : Activity() {
         val normalized=aiNormalize(command)
         return Regex("(?<![a-z0-9])(?:tum dunya|butun dunya|dunya geneli[a-z]*|dunya capinda|dunya ulkeleri[a-z]*|tum ulkeler[a-z]*|butun ulkeler[a-z]*|worldwide|all countries|global)(?![a-z0-9])").containsMatchIn(normalized)
     }
+    // Interpret only recognized scope, category and neutral request words locally.
+    // Unrecognized qualifiers and exclusions retain the existing AI confirmation path.
+    private fun aiLocalCountryCommand(command:String):AiCommand? {
+        val normalized=aiNormalize(command).trim()
+        val countries=aiExplicitCountries(command)
+        val global=aiGlobalRequested(command)
+        if(countries.size>1 || (global && countries.isNotEmpty())) return null
+        val scope=if(global) "ALL" else countries.singleOrNull() ?: return null
+        var rest=normalized
+        if(global) {
+            rest=rest.replace(Regex("(?<![a-z0-9])(?:tum dunya|butun dunya|dunya geneli[a-z]*|dunya capinda|dunya ulkeleri[a-z]*|tum ulkeler[a-z]*|butun ulkeler[a-z]*|worldwide|all countries|global)(?![a-z0-9])")," ")
+        } else {
+            for((alias,code) in aiCountryAliases.sortedByDescending { it.first.length }) {
+                if(code==scope) rest=rest.replace(Regex("(?<![a-z0-9])"+Regex.escape(alias)+"(?:nin|nun|in|un)?(?![a-z0-9])")," ")
+            }
+            rest=rest.replace(Regex("(?<![a-z0-9])"+scope.lowercase(Locale.ROOT)+"(?![a-z0-9])")," ")
+        }
+        val words=rest.split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }
+        val neutral=setOf("simdi","bana","lutfen","bul","ara","goster","listele","getir","ve","ile","tv","televizyon","kanal","kanallar","kanallari","kanallarini","yayin","yayinlari","yayinlarini","kategori","kategoriler","kategorileri","tum","butun","hepsi","all")
+        if(words.any { it !in neutral && aiExplicitGroups(it)==null }) return null
+        val groups=aiExplicitGroups(command) ?: aiGroups.toSet()
+        return AiCommand(scope,groups)
+    }
     private fun aiInterpret(endpoint:String,key:String,command:String):AiCommand {
         if(Regex("(^|[^a-z0-9])(18\\+|xxx|adult|porn|erotik|yetiskin)([^a-z0-9]|$)").containsMatchIn(aiNormalize(command))) throw PocketUnsupportedCommand()
         val explicitCountries=aiExplicitCountries(command)
@@ -1884,7 +1907,7 @@ class MainActivity : Activity() {
         val explicitCountry=if(global) "ALL" else explicitCountries.firstOrNull()
         val explicitGroups=aiExplicitGroups(command)
         val messages=JSONArray()
-            .put(JSONObject().put("role","system").put("content","Return only JSON: {\"country\":\"DE\",\"categories\":[\"haber\"]} (example only). Use requested ISO alpha-2 country, never infer from language. Categories: yerel, ulusal, belgesel, film, dizi, çocuk, spor, haber. All means all eight. No URLs."))
+            .put(JSONObject().put("role","system").put("content","JSON only: {\"country\":\"DE\",\"categories\":[\"haber\"]}. Use requested ISO country, not language. Categories: yerel, ulusal, belgesel, film, dizi, çocuk, spor, haber or all. No URLs."))
             .put(JSONObject().put("role","user").put("content",command))
         val model=pocketPhase("Model listesi") { pocketModel(endpoint,key) }
         val payload=JSONObject().put("messages",messages).put("temperature",0).put("max_tokens",96).put("stream",false)
@@ -1939,12 +1962,17 @@ class MainActivity : Activity() {
     private fun aiCommandMenu() {
         if(aiBusy) { toast("AI araması devam ediyor"); return }
         val endpoint=aiEndpoint(aiPrefs.getString("endpoint","").orEmpty())
-        if(endpoint==null) { aiSettings(); return }
-        val e=input("Örn. Almanya haber ve belgesel")
+        val e=input("Örn. Dünya genelinde haber ve belgesel")
         AlertDialog.Builder(this).setTitle("PocketPal • Kanal ara").setView(e)
             .setPositiveButton("Komutu yorumla") { _,_ ->
                 val command=e.text.toString().trim()
                 if(command.isEmpty() || command.length>500) { toast("Kısa bir ülke ve kategori komutu yazın"); return@setPositiveButton }
+                val local=aiLocalCountryCommand(command)
+                if(local!=null) {
+                    aiConfirmCommand(local,"Yerel yorumlama • PocketPal kullanılmadı. Ülke ve kategorileri onaylayın.")
+                    return@setPositiveButton
+                }
+                if(endpoint==null) { aiSettings(); return@setPositiveButton }
                 aiBusy=true
                 val progress=importStatus("PocketPal komutu yorumluyor…")
                 Thread {
@@ -1956,17 +1984,17 @@ class MainActivity : Activity() {
                             val parsed=result.getOrNull()
                             if(parsed==null) AlertDialog.Builder(this).setTitle("PocketPal bağlantı ve yanıt kontrolü")
                                 .setMessage(pocketErrorMessage(result.exceptionOrNull())).setPositiveButton("Tamam",null).show()
-                            else if(category==iptvTrial && screen==null) aiConfirmCommand(parsed)
+                            else if(category==iptvTrial && screen==null) aiConfirmCommand(parsed,"PocketPal AI yanıtı")
                             else toast("IPTV Deneme bölümünden yeniden arama başlatın")
                         }
                     }
                 }.start()
             }.setNegativeButton("İptal",null).show()
     }
-    private fun aiConfirmCommand(command:AiCommand) {
+    private fun aiConfirmCommand(command:AiCommand,method:String="") {
         val groups=aiGroups.filter { it in command.groups }
         AlertDialog.Builder(this).setTitle("Arama onayı")
-            .setMessage(aiScopeLabel(command.country)+"\n"+groups.joinToString(", ")+
+             .setMessage((if(method.isNotBlank()) method+"\n\n" else "")+aiScopeLabel(command.country)+"\n"+groups.joinToString(", ")+
                 (if(command.country=="ALL") "\nHer aramada sıradaki 5 ülke taranır. Tüm ülkeler için aramayı tekrarlayabilirsiniz." else "")+
                 "\n10 yerleşik katalog; ${aiCatalogs().size}/40 ek katalog kayıtlı. Ek kataloglar dönüşümlü taranır. Yayın izinleri ayrıca doğrulanmalıdır.")
             .setPositiveButton("Kaynaklarda ara") { _,_ -> aiSearch(command) }
