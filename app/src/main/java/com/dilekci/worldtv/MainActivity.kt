@@ -556,8 +556,14 @@ class MainActivity : Activity() {
         val address=input("http://192.168.x.x:8080").apply { setText(aiPrefs.getString("endpoint","")) }
         val secret=input(if(hasSecret) "Anahtar kayıtlı • değiştirmek için gir" else "PocketPal API anahtarı (varsa)").apply {
             inputType=android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            isSaveEnabled=false
+            if(android.os.Build.VERSION.SDK_INT>=26) importantForAutofill=View.IMPORTANT_FOR_AUTOFILL_NO
         }
-        box.addView(address); box.addView(secret)
+        val clearConnection=Button(this).apply {
+            text="IP VE ANAHTARI SİL"
+            isEnabled=hasSecret || aiPrefs.contains("endpoint")
+        }
+        box.addView(address); box.addView(secret); box.addView(clearConnection)
         val dialog=AlertDialog.Builder(this).setTitle("PocketPal AI • Kalıcı bağlantı")
             .setView(box).setMessage("Adres ve şifreli API anahtarı bu cihazda saklanır. Aynı adres için anahtar alanını boş bırakırsanız mevcut anahtar korunur. Güvenilir yerel ağ kullanın.")
             .setPositiveButton("Kaydet") { _,_ ->
@@ -576,10 +582,29 @@ class MainActivity : Activity() {
             }.setNegativeButton("İptal",null)
         if(hasSecret) dialog.setNeutralButton("Anahtarı sil") { _,_ ->
             AlertDialog.Builder(this).setMessage("Yalnızca kayıtlı PocketPal API anahtarı kaldırılsın mı? Sunucu adresi ve kanallar korunur.")
-                .setPositiveButton("Sil") { _,_ -> aiPrefs.edit().remove(pocketSecretPref).apply(); toast("Kayıtlı anahtar kaldırıldı") }
+                .setPositiveButton("Sil") { _,_ ->
+                    if(aiBusy) { toast("AI işlemi devam ediyor"); return@setPositiveButton }
+                    val ok=runCatching { aiPrefs.edit().remove(pocketSecretPref).commit() }.getOrDefault(false)
+                    toast(if(ok) "Kayıtlı anahtar kaldırıldı" else "Anahtar silme işlemi tamamlanamadı")
+                }
                 .setNegativeButton("İptal",null).show()
         }
-        dialog.show()
+        val shown=dialog.create()
+        shown.setOnDismissListener { secret.text.clear() }
+        shown.show()
+        shown.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        clearConnection.setOnClickListener {
+            if(aiBusy) { toast("AI işlemi devam ediyor"); return@setOnClickListener }
+            shown.dismiss()
+            AlertDialog.Builder(this).setTitle("IP ve API anahtarını sil")
+                .setMessage("Yalnızca kayıtlı PocketPal sunucu adresi ve API anahtarı silinecek. Kanallar, favoriler ve diğer ayarlar korunur. Daha önce oluşturulan yedek dosyaları değişmez.")
+                .setPositiveButton("Sil") { _,_ ->
+                    if(aiBusy) { toast("AI işlemi devam ediyor"); return@setPositiveButton }
+                    val ok=runCatching { aiPrefs.edit().remove("endpoint").remove(pocketSecretPref).commit() }.getOrDefault(false)
+                    toast(if(ok) "IP adresi ve API anahtarı kaldırıldı" else "Bağlantı kaydını silme işlemi tamamlanamadı")
+                }
+                .setNegativeButton("İptal",null).show()
+        }
     }
     private fun aiSources():List<AiSource> {
         return runCatching {
