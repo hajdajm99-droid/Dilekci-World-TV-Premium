@@ -248,7 +248,8 @@ class MainActivity : Activity() {
         configureTouchNavigation()
         showHome()
         binding.root.background=GlobeArt(false)
-        if(state==null) showStartup()
+        if(portableRestoreState.getBoolean("pending",false)) portableInterruptedWarning()
+        else if(state==null) showStartup()
     }
     private fun text(s:String)=TextView(this).apply { text=s; textSize=19f; setTextColor(-1); setPadding(dp(8),dp(8),dp(8),dp(8)) }
     private fun item(s:String,size:Float=19f,action:()->Unit)=text(s).apply { textSize=size; isFocusable=true; isClickable=true; setBackgroundResource(R.drawable.nav_item_background); setOnClickListener { action() } }
@@ -3664,6 +3665,406 @@ class MainActivity : Activity() {
             runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { if(ok && selectedFile==bucket) selectedFile=null; render(); toast(if(ok) "Liste silindi" else "Liste silinemedi") } }
         }.start()
     }
+    // FINAL 133: opt-in, portable encrypted backup. No changes to playback or import rules.
+    // The document picker is the only destination/source; no network transfer is performed.
+    private val portablePrefs = listOf(
+        "world_management_v1", "world_tv_saved", "world_trial_cache", "trial_imports",
+        "iptv_saved", "iptv_selection_v1", "movie_resume_v1", "series_resume_v1",
+        "docs_resume_v1", "iptv_ai_search_v1", "catalog_inventory_comparison_v1",
+        "review_inventory_summary_v1"
+    )
+    private data class PortableTable(val name:String,val columns:List<String>,val numbers:Set<Int>,val where:String?=null)
+    private fun portableTables() = listOf(
+        PortableTable("ch",listOf("id","bucket","name","url","country","hls","grp"),setOf(0,5),"bucket<>'world_import_staging'"),
+        PortableTable("migrated",listOf("bucket"),emptySet()),
+        PortableTable("iptv_named",listOf("bucket","title"),emptySet()),
+        PortableTable("category_order",listOf("channel_id","rank"),setOf(0,1),"channel_id IN (SELECT id FROM ch WHERE bucket<>'world_import_staging')"),
+        PortableTable("iptv_order",listOf("channel_id","rank"),setOf(0,1),"channel_id IN (SELECT id FROM ch WHERE bucket='iptv')"),
+        PortableTable("movie_posters",listOf("url","image"),emptySet()),
+        PortableTable("series_posters",listOf("url","image"),emptySet()),
+        PortableTable("docs_posters",listOf("url","image"),emptySet())
+    )
+    private val portableMagic = "DWTBACK1".toByteArray(Charsets.US_ASCII)
+    private val portableCipherLimit = 16 * 1024 * 1024
+    private val portablePlainLimit = 64L * 1024 * 1024
+    private val portableStringLimit = 16 * 1024 * 1024
+    private val portableRowLimit = 250000
+    private class PortableLimit : java.io.IOException()
+    private class PortableNotEmpty : java.io.IOException()
+    private class PortableInvalid : java.io.IOException()
+    private class PortableRollbackFailed : java.io.IOException()
+    private val portableRestoreState get()=getSharedPreferences("portable_restore_state_v1",MODE_PRIVATE)
+    private fun portableInterruptedWarning() {
+        AlertDialog.Builder(this).setTitle("Yarım kalmış yedek işlemi")
+            .setMessage("Önceki geri yükleme kesintiye uğramış olabilir. Kayıtları kontrol edin ve orijinal şifreli yedeği saklayın. Hiçbir kayıt otomatik silinmez.")
+            .setPositiveButton("Tamam",null).show()
+    }
+    private class PortableBoundedOutput(out:java.io.OutputStream,private val max:Long):java.io.FilterOutputStream(out) {
+        private var count=0L
+        private fun add(n:Int) { if(n<0 || count+n>max) throw PortableLimit(); count+=n }
+        override fun write(b:Int) { add(1); out.write(b) }
+        override fun write(b:ByteArray,off:Int,len:Int) { add(len); out.write(b,off,len) }
+    }
+    private class PortableBoundedInput(input:java.io.InputStream,private val max:Long):java.io.FilterInputStream(input) {
+        private var count=0L
+        private fun add(n:Int) { if(n>0) { count+=n; if(count>max) throw PortableLimit() } }
+        override fun read():Int { val b=super.read(); if(b>=0) add(1); return b }
+        override fun read(b:ByteArray,off:Int,len:Int):Int { val n=super.read(b,off,len); add(n); return n }
+    }
+    private fun portableText(out:java.io.DataOutputStream,value:String) {
+        val bytes=value.toByteArray(Charsets.UTF_8)
+        if(bytes.size>portableStringLimit) throw PortableLimit()
+        out.writeInt(bytes.size); out.write(bytes)
+    }
+    private fun portableCount(input:java.io.DataInputStream,max:Int):Int {
+        val n=input.readInt(); if(n !in 0..max) throw PortableInvalid(); return n
+    }
+    private fun portableText(input:java.io.DataInputStream):String {
+        val bytes=ByteArray(portableCount(input,portableStringLimit))
+        input.readFully(bytes)
+        return String(bytes,Charsets.UTF_8)
+    }
+    private fun portableWriteValue(out:java.io.DataOutputStream,value:Any) {
+        when(value) {
+            is String -> { out.writeByte(1); portableText(out,value) }
+            is Boolean -> { out.writeByte(2); out.writeBoolean(value) }
+            is Int -> { out.writeByte(3); out.writeInt(value) }
+            is Long -> { out.writeByte(4); out.writeLong(value) }
+            is Float -> { out.writeByte(5); out.writeFloat(value) }
+            is Set<*> -> {
+                if(value.size>portableRowLimit) throw PortableLimit()
+                out.writeByte(6); out.writeInt(value.size)
+                value.forEach { portableText(out,it as? String ?: throw PortableInvalid()) }
+            }
+            else -> throw PortableInvalid()
+        }
+    }
+    private fun portableReadValue(input:java.io.DataInputStream):Any=when(input.readUnsignedByte()) {
+        1 -> portableText(input)
+        2 -> input.readBoolean()
+        3 -> input.readInt()
+        4 -> input.readLong()
+        5 -> input.readFloat()
+        6 -> linkedSetOf<String>().apply { repeat(portableCount(input,portableRowLimit)) { add(portableText(input)) } }
+        else -> throw PortableInvalid()
+    }
+    private fun portablePrefSnapshot():Map<String,Map<String,Any>> =
+        portablePrefs.associateWith { name ->
+            getSharedPreferences(name,MODE_PRIVATE).all.mapValues { (_,value) ->
+                when(value) {
+                    is Set<*> -> value.map { it as? String ?: throw PortableInvalid() }.toSet()
+                    null -> throw PortableInvalid()
+                    else -> value
+                }
+            }
+        }
+    private fun portableCommitPrefs(values:Map<String,Map<String,Any>>) {
+        for(name in portablePrefs) {
+            val editor=getSharedPreferences(name,MODE_PRIVATE).edit().clear()
+            for((key,value) in values.getValue(name)) {
+                when(value) {
+                    is String -> editor.putString(key,value)
+                    is Boolean -> editor.putBoolean(key,value)
+                    is Int -> editor.putInt(key,value)
+                    is Long -> editor.putLong(key,value)
+                    is Float -> editor.putFloat(key,value)
+                    is Set<*> -> editor.putStringSet(key,value.map { it as? String ?: throw PortableInvalid() }.toSet())
+                    else -> throw PortableInvalid()
+                }
+            }
+            if(!editor.commit()) throw java.io.IOException()
+        }
+    }
+    private fun portableCipher(mode:Int,password:CharArray,header:ByteArray):javax.crypto.Cipher {
+        val salt=header.copyOfRange(portableMagic.size,portableMagic.size+16)
+        val iv=header.copyOfRange(portableMagic.size+16,portableMagic.size+28)
+        val spec=javax.crypto.spec.PBEKeySpec(password,salt,600000,256)
+        val key=try {
+            javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        } finally { spec.clearPassword() }
+        return try {
+            javax.crypto.Cipher.getInstance("AES/GCM/NoPadding").apply {
+                init(mode,javax.crypto.spec.SecretKeySpec(key,"AES"),javax.crypto.spec.GCMParameterSpec(128,iv))
+                updateAAD(header)
+            }
+        } finally { key.fill(0) }
+    }
+    private fun portableSnapshot():ByteArray {
+        val bytes=java.io.ByteArrayOutputStream()
+        val compressed=PortableBoundedOutput(bytes,portableCipherLimit.toLong())
+        val store=db
+        store.beginTransactionNonExclusive()
+        try {
+            val gzip=java.util.zip.GZIPOutputStream(compressed)
+            java.io.DataOutputStream(PortableBoundedOutput(gzip,portablePlainLimit)).use { out ->
+                portableText(out,"com.dilekci.worldtv.portable.1")
+                val prefs=portablePrefSnapshot()
+                val ai=prefs.getValue("iptv_ai_search_v1")
+                // Do not export the AndroidKeyStore-wrapped value: it cannot be opened on a new install.
+                val secret=if(ai.containsKey(pocketSecretPref)) {
+                    val endpoint=ai["endpoint"] as? String ?: throw PocketSecretUnavailable()
+                    if(aiEndpoint(endpoint)!=endpoint) throw PocketSecretUnavailable()
+                    pocketReadSecret(endpoint).also { if(it.isEmpty()) throw PocketSecretUnavailable() }
+                } else ""
+                portableText(out,secret)
+                out.writeInt(portablePrefs.size)
+                for(name in portablePrefs) {
+                    portableText(out,name)
+                    val fields=prefs.getValue(name).filterKeys { name!="iptv_ai_search_v1" || it!=pocketSecretPref }
+                    if(fields.size>portableRowLimit) throw PortableLimit()
+                    out.writeInt(fields.size)
+                    for((key,value) in fields) { portableText(out,key); portableWriteValue(out,value) }
+                }
+                val tables=portableTables()
+                out.writeInt(tables.size)
+                for(table in tables) {
+                    portableText(out,table.name)
+                    val columns=table.columns.toTypedArray()
+                    store.query(table.name,columns,table.where,null,null,null,columns.first()).use { cursor ->
+                        // A sentinel avoids a second count query and lets SQLite stream rows.
+                        var rows=0
+                        while(cursor.moveToNext()) {
+                            if(++rows>portableRowLimit) throw PortableLimit()
+                            out.writeBoolean(true)
+                            for(i in columns.indices) {
+                                if(i in table.numbers) out.writeLong(cursor.getLong(i))
+                                else portableText(out,cursor.getString(i))
+                            }
+                        }
+                        out.writeBoolean(false)
+                    }
+                }
+                portableText(out,"DWT-END-1")
+            }
+            store.setTransactionSuccessful()
+        } finally { store.endTransaction() }
+        return bytes.toByteArray()
+    }
+    private fun portableExport(uri:android.net.Uri,password:CharArray) {
+        val random=ByteArray(28).also { java.security.SecureRandom().nextBytes(it) }
+        val header=portableMagic+random
+        val cipher=portableCipher(javax.crypto.Cipher.ENCRYPT_MODE,password,header)
+        val snapshot=portableSnapshot()
+        val encrypted=try { cipher.doFinal(snapshot) } finally { snapshot.fill(0) }
+        try {
+            contentResolver.openOutputStream(uri,"wt")?.use { output ->
+                output.write(header); output.write(encrypted); output.flush()
+            } ?: throw java.io.IOException()
+        } finally { encrypted.fill(0) }
+    }
+    private fun portableReadEncrypted(uri:android.net.Uri,password:CharArray):ByteArray {
+        val header=ByteArray(portableMagic.size+28)
+        val encrypted=contentResolver.openInputStream(uri)?.use { stream ->
+            val input=java.io.DataInputStream(stream)
+            input.readFully(header)
+            if(!header.copyOfRange(0,portableMagic.size).contentEquals(portableMagic)) throw PortableInvalid()
+            val bytes=java.io.ByteArrayOutputStream()
+            val bounded=PortableBoundedOutput(bytes,portableCipherLimit.toLong()+16)
+            val block=ByteArray(8192)
+            while(true) {
+                val n=input.read(block)
+                if(n<0) break
+                if(n>0) bounded.write(block,0,n)
+            }
+            bytes.toByteArray()
+        } ?: throw java.io.IOException()
+        if(encrypted.size<16) throw PortableInvalid()
+        // Authenticate the entire file BEFORE parsing or making any database changes.
+        return try { portableCipher(javax.crypto.Cipher.DECRYPT_MODE,password,header).doFinal(encrypted) }
+        finally { encrypted.fill(0) }
+    }
+    private fun portableEmpty(store:android.database.sqlite.SQLiteDatabase,prefs:Map<String,Map<String,Any>>):Boolean {
+        // A fresh install creates migration markers; those are not user records.
+        if(prefs.any { (name,values) ->
+            values.any { (key,value) ->
+                !(name=="iptv_saved" && key=="named_files_migrated" && value is Boolean)
+            }
+        }) return false
+        if(getSharedPreferences("shared_review_summary_link_v1",MODE_PRIVATE).all.isNotEmpty()) return false
+        return portableTables().filter { it.name!="migrated" }.all { table ->
+            !store.rawQuery("SELECT 1 FROM "+table.name+" LIMIT 1",null).use { it.moveToFirst() }
+        }
+    }
+    private fun portableRestore(uri:android.net.Uri,password:CharArray) {
+        val compressed=portableReadEncrypted(uri,password)
+        try {
+            val store=db
+            val oldPrefs=portablePrefSnapshot()
+            if(portableRestoreState.getBoolean("pending",false) || !portableEmpty(store,oldPrefs)) throw PortableNotEmpty()
+            val nextPrefs=linkedMapOf<String,Map<String,Any>>()
+            var prefsTouched=false
+            var markerWritten=false
+            try {
+                store.beginTransaction()
+                try {
+                    // Perform the empty-target check again while holding the database write transaction.
+                    if(!portableEmpty(store,portablePrefSnapshot())) throw PortableNotEmpty()
+                    java.io.DataInputStream(PortableBoundedInput(
+                        java.util.zip.GZIPInputStream(java.io.ByteArrayInputStream(compressed)),portablePlainLimit
+                    )).use { input ->
+                        if(portableText(input)!="com.dilekci.worldtv.portable.1") throw PortableInvalid()
+                        val secret=portableText(input)
+                        if(portableCount(input,portablePrefs.size)!=portablePrefs.size) throw PortableInvalid()
+                        for(name in portablePrefs) {
+                            if(portableText(input)!=name) throw PortableInvalid()
+                            val values=linkedMapOf<String,Any>()
+                            repeat(portableCount(input,portableRowLimit)) {
+                                val key=portableText(input)
+                                if(values.containsKey(key) || (name=="iptv_ai_search_v1" && key==pocketSecretPref)) throw PortableInvalid()
+                                values[key]=portableReadValue(input)
+                            }
+                            nextPrefs[name]=values
+                        }
+                        val ai=nextPrefs.getValue("iptv_ai_search_v1").toMutableMap()
+                        val endpoint=ai["endpoint"]
+                        if(endpoint!=null && (endpoint !is String || aiEndpoint(endpoint)!=endpoint)) throw PortableInvalid()
+                        if(secret.isNotEmpty()) {
+                            if(endpoint !is String) throw PortableInvalid()
+                            ai[pocketSecretPref]=pocketEncrypt(endpoint,secret)
+                        }
+                        nextPrefs["iptv_ai_search_v1"]=ai
+                        val tables=portableTables()
+                        if(portableCount(input,tables.size)!=tables.size) throw PortableInvalid()
+                        // Only the automatically-created migration markers can exist at this point.
+                        if(!portableRestoreState.edit().putBoolean("pending",true).commit()) throw java.io.IOException()
+                        markerWritten=true
+                        store.delete("migrated",null,null)
+                        for(table in tables) {
+                            if(portableText(input)!=table.name) throw PortableInvalid()
+                            var rows=0
+                            while(input.readBoolean()) {
+                                if(++rows>portableRowLimit) throw PortableLimit()
+                                val values=android.content.ContentValues()
+                                for(i in table.columns.indices) {
+                                    val column=table.columns[i]
+                                    if(i in table.numbers) values.put(column,input.readLong())
+                                    else values.put(column,portableText(input))
+                                }
+                                if(table.name=="ch") {
+                                    val bucket=values.getAsString("bucket") ?: throw PortableInvalid()
+                                    if(bucket !in permanentBuckets.values && bucket !in listOf("world","cache","iptv") &&
+                                        !bucket.startsWith("named_iptv_")) throw PortableInvalid()
+                                    if(values.getAsLong("id")<=0L || values.getAsLong("hls") !in 0L..1L) throw PortableInvalid()
+                                }
+                                if(table.name=="iptv_named" && !(values.getAsString("bucket") ?: "").startsWith("named_iptv_")) throw PortableInvalid()
+                                if(store.insertOrThrow(table.name,null,values)<0L) throw PortableInvalid()
+                            }
+                        }
+                        if(portableText(input)!="DWT-END-1" || input.read()!=-1) throw PortableInvalid()
+                    }
+                    // Commit prefs only after complete authenticated payload parsing.
+                    prefsTouched=true
+                    portableCommitPrefs(nextPrefs)
+                    store.setTransactionSuccessful()
+                } finally { store.endTransaction() }
+            } catch(e:Exception) {
+                if(prefsTouched && !runCatching { portableCommitPrefs(oldPrefs) }.isSuccess) throw PortableRollbackFailed()
+                if(markerWritten && !portableRestoreState.edit().remove("pending").commit()) throw PortableRollbackFailed()
+                throw e
+            }
+            if(markerWritten && !portableRestoreState.edit().remove("pending").commit()) throw PortableRollbackFailed()
+        } finally { compressed.fill(0) }
+    }
+    private fun portableAvailable():Boolean {
+        if(android.os.Build.VERSION.SDK_INT<26) { toast("Şifreli yedekleme Android 8 ve üzerini gerektirir"); return false }
+        if(busy || trialBusy || aiBusy || cacheSyncing || inspectingReviewInventory || readingSharedReviewSummary) {
+            toast("Devam eden işlemin bitmesini bekleyin"); return false
+        }
+        return true
+    }
+    private fun portablePick(export:Boolean) {
+        if(!portableAvailable()) return
+        val title=if(export) "Şifreli yedek oluştur" else "Şifreli yedeği geri yükle"
+        val message=if(export)
+            "İzinli kayıtlar, favoriler, yerel veritabanı ve ayarlar şifreli tek dosyaya kaydedilir. PocketPal adresi ve API anahtarı da dahil edilir. Parolayı unutursanız dosya açılamaz. Dosyayı uygulama dışında, özel bir konumda saklayın."
+        else "Yalnızca yeni kurulmuş, kişisel kaydı olmayan uygulamaya geri yüklenebilir. Mevcut kayıtlar otomatik silinmez. Yedek dosyasını ve parolasını hazırlayın. İşlem sırasında uygulamayı kapatmayın."
+        AlertDialog.Builder(this).setTitle(title).setMessage(message)
+            .setPositiveButton("Devam") { _,_ ->
+                if(!portableAvailable()) return@setPositiveButton
+                try {
+                    val intent=Intent(if(export) Intent.ACTION_CREATE_DOCUMENT else Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type=if(export) "application/octet-stream" else "*/*"
+                        if(export) putExtra(Intent.EXTRA_TITLE,"Dilekci_WorldTV_"+java.text.SimpleDateFormat("yyyyMMdd_HHmmss",Locale.ROOT).format(java.util.Date())+".dwtbackup")
+                    }
+                    startActivityForResult(intent,if(export) 530 else 531)
+                } catch(e:Exception) { toast("Dosya seçici açılamadı") }
+            }.setNegativeButton("İptal",null).show()
+    }
+    private fun portablePassword(uri:android.net.Uri,export:Boolean) {
+        if(!portableAvailable()) return
+        val container=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(20),0,dp(20),0) }
+        fun passwordField(label:String)=EditText(this).apply {
+            hint=label
+            inputType=android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            filters=arrayOf<android.text.InputFilter>(android.text.InputFilter.LengthFilter(128))
+            setSingleLine(true); isSaveEnabled=false
+            if(android.os.Build.VERSION.SDK_INT>=26) importantForAutofill=View.IMPORTANT_FOR_AUTOFILL_NO
+        }
+        val first=passwordField("Yedek parolası (en az 12 karakter)")
+        val second=if(export) passwordField("Parolayı yeniden girin") else null
+        container.addView(first); second?.let { container.addView(it) }
+        val dialog=AlertDialog.Builder(this).setTitle(if(export) "Yedek parolası oluştur" else "Yedek parolasını girin")
+            .setView(container).setPositiveButton(if(export) "Yedekle" else "Geri yükle",null)
+            .setNegativeButton("İptal",null).create()
+        dialog.setOnDismissListener { first.text.clear(); second?.text?.clear() }
+        dialog.show()
+        dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val password=CharArray(first.text.length) { first.text[it] }
+            val matches=second==null || (second.text.length==password.size && password.indices.all { password[it]==second.text[it] })
+            if(password.size<12 || !matches) {
+                password.fill('\u0000')
+                first.error=if(!matches) "Parolalar eşleşmiyor" else "En az 12 karakter girin"
+            } else {
+                dialog.dismiss()
+                if(!portableAvailable()) password.fill('\u0000') else portableRun(uri,export,password)
+            }
+        }
+    }
+    private fun portableRun(uri:android.net.Uri,export:Boolean,password:CharArray) {
+        busy=true
+        // A modal progress dialog blocks simultaneous user edits; work is off the UI thread.
+        val progress=AlertDialog.Builder(this).setTitle(if(export) "Şifreli yedek oluşturuluyor" else "Yedek doğrulanıyor ve yükleniyor")
+            .setMessage("Lütfen bekleyin. Uygulamayı kapatmayın.").setCancelable(false).show()
+        Thread {
+            val result=try {
+                if(export) portableExport(uri,password) else portableRestore(uri,password)
+                null
+            } catch(e:Exception) {
+                when(e) {
+                    is PortableNotEmpty -> "Geri yükleme yapılmadı: hedef uygulamada kayıt veya ayar var. Mevcut veriler silinmedi."
+                    is PortableLimit -> "Yedek güvenli boyut sınırını aşıyor. İşlem tamamlanmadı."
+                    is PocketSecretUnavailable -> "PocketPal anahtarı bu cihazda açılamadı. Yedek oluşturulmadı."
+                    is javax.crypto.AEADBadTagException -> "Parola yanlış veya yedek dosyası hasarlı. Geri yükleme yapılmadı."
+                    is PortableRollbackFailed -> "Kayıt geri alma tamamlanamadı. Yedek dosyasını saklayın; uygulamayı kullanmadan önce kontrol edin."
+                    else -> if(export) "Yedek tamamlanamadı. Eksik dosyayı geçerli yedek olarak kullanmayın."
+                        else "Yedek okunamadı veya geri yükleme tamamlanamadı. Yedek dosyasını saklayın."
+                }
+            } finally { password.fill('\u0000') }
+            runOnUiThread {
+                busy=false
+                if(!isDestroyed && !isFinishing) {
+                    progress.dismiss()
+                    if(result==null && !export) {
+                        AlertDialog.Builder(this@MainActivity).setTitle("Geri yükleme tamamlandı")
+                            .setMessage("Kayıtlar yüklendi. Uygulama ekranı yenilenecek.")
+                            .setCancelable(false).setPositiveButton("Tamam") { _,_ -> recreate() }.show()
+                    } else {
+                        AlertDialog.Builder(this@MainActivity).setTitle(if(result==null) "Yedek oluşturuldu" else "İşlem tamamlanamadı")
+                            .setMessage(result ?: "Şifreli yedek seçtiğiniz konuma kaydedildi. Parolayı ve dosyayı güvenli bir yerde saklayın.")
+                            .setPositiveButton("Tamam",null).show()
+                    }
+                }
+            }
+        }.start()
+    }
+    private fun portableDocumentResult(requestCode:Int,resultCode:Int,data:Intent?) {
+        if(resultCode!=RESULT_OK) return
+        val uri=data?.data ?: return
+        portablePassword(uri,requestCode==530)
+    }
+
     private fun renderSettings(row:LinearLayout) {
         binding.contentTitle.text="DİLEKÇİ WORLD TV PREMIUM"; binding.contentDescription.text="Uygulama ve sistem bilgi merkezi"
         val l=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }; val r=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
@@ -3672,6 +4073,8 @@ class MainActivity : Activity() {
         l.addView(item("Sistem bilgileri",17f) { showSystemInfo(r) })
         l.addView(item("Bilgileri yenile",16f) { showSystemInfo(r) })
         l.addView(item("IPTV liste yönetimi",16f) { showSettingsLists(r) })
+        l.addView(item("🔐 Şifreli yedek oluştur",16f) { portablePick(true) })
+        l.addView(item("📂 Şifreli yedeği geri yükle",16f) { portablePick(false) })
         showSystemInfo(r)
     }
     private var settingsRequest=0L
@@ -4647,7 +5050,7 @@ class MainActivity : Activity() {
     }
     private fun pickFile(request:Int=501) { try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="*/*" },request) } catch(e:Exception) { toast("Dosya seçici bulunamadı") } }
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?) {
-        super.onActivityResult(requestCode,resultCode,data); if(requestCode==520) { aiExportResult(resultCode,data); return }; if(requestCode==521) { aiScannerInventoryResult(resultCode,data); return }; if(requestCode==522) { reviewInventoryResult(resultCode,data); return }; if(requestCode==523) { sharedReviewSummaryResult(resultCode,data); return }; if(requestCode==524) { scannerDirectSummaryResult(resultCode,data); return }; if(requestCode !in 501..512) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy || trialBusy) { toast("Liste yükleniyor"); return }; busy=true
+        super.onActivityResult(requestCode,resultCode,data); if(requestCode==530 || requestCode==531) { portableDocumentResult(requestCode,resultCode,data); return }; if(requestCode==520) { aiExportResult(resultCode,data); return }; if(requestCode==521) { aiScannerInventoryResult(resultCode,data); return }; if(requestCode==522) { reviewInventoryResult(resultCode,data); return }; if(requestCode==523) { sharedReviewSummaryResult(resultCode,data); return }; if(requestCode==524) { scannerDirectSummaryResult(resultCode,data); return }; if(requestCode !in 501..512) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy || trialBusy) { toast("Liste yükleniyor"); return }; busy=true
         val manualCountry=if(requestCode==502) pendingWorldCountry else null; pendingWorldCountry=null
         val progress=importStatus("M3U dosyası yükleniyor...")
         Thread { try { val filename=contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use { c -> if(c.moveToFirst()) c.getString(0) else null } ?: "M3U dosyası"
