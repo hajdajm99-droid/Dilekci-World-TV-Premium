@@ -483,7 +483,7 @@ class MainActivity : Activity() {
     private data class AiScanJob(val command:AiCommand,val source:AiSource,val builtIn:Boolean)
     private fun aiScopeName(country:String)=if(country=="ALL") "Dünya geneli" else countryName(country)
     private fun aiScopeLabel(country:String)=if(country=="ALL") "🌍 Dünya geneli" else "${flag(country)} ${countryName(country)} ($country)"
-    private data class AiResult(val command:AiCommand,val items:List<Channel>,val file:java.io.File?,val scanned:Int,val failed:Int,val freshSources:Int=0,val discoveryWarnings:Int=0,val downloadsSaved:Int=0,val downloadsFailed:Int=0,val newChannels:Int=0,val countries:List<String> = emptyList(),val sourceDomains:Int=0,val readCatalogs:List<String> = emptyList(),val failedCatalogs:List<String> = emptyList(),val scannerTransferUri:android.net.Uri?=null)
+    private data class AiResult(val command:AiCommand,val items:List<Channel>,val file:java.io.File?,val scanned:Int,val failed:Int,val freshSources:Int=0,val discoveryWarnings:Int=0,val downloadsSaved:Int=0,val downloadsFailed:Int=0,val newChannels:Int=0,val countries:List<String> = emptyList(),val sourceDomains:Int=0,val readCatalogs:List<String> = emptyList(),val failedCatalogs:List<String> = emptyList(),val scannerTransferReport:String="")
     private val aiGroups=listOf("yerel","ulusal","belgesel","film","dizi","çocuk","spor","haber")
     private val aiPrefs get()=getSharedPreferences("iptv_ai_search_v1",MODE_PRIVATE)
     private val pocketSecretAlias="dilekci.pocketpal.aes.v1"
@@ -2281,42 +2281,34 @@ class MainActivity : Activity() {
         }
     }
 
-    // M3U transfer only. Use the already published Downloads content URI;
-    // the Scanner owns validation, user confirmation, quality testing and output.
-    private val scannerTransferRequest=525
-    private val scannerTransferPackage="com.dilekci.scanner.ai.pro"
-    private var pendingScannerTransfer:android.net.Uri?=null
-
-    private fun launchPendingScannerTransfer() {
-        if(!resumed || isFinishing || isDestroyed) return
-        val uri=pendingScannerTransfer ?: return
-        pendingScannerTransfer=null
-        try {
-            // Fresh explicit Activity for result, no NEW_TASK/SINGLE_TOP flags.
-            // The read grant is temporary and limited to this one file.
-            val request=Intent("com.dilekci.scanner.ai.pro.IMPORT_APPROVED_M3U").apply {
-                setClassName(scannerTransferPackage,scannerTransferPackage+".MainActivity")
-                setDataAndType(uri,"audio/x-mpegurl")
-                clipData=android.content.ClipData.newRawUri("M3U",uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    // Background transfer only: no Intent launches Scanner. The report is
+    // based on the receiver's durable folder-storage acknowledgment.
+    private fun transferM3uWithoutOpeningScanner(uri:android.net.Uri):String {
+        val target="com.dilekci.scanner.ai.pro"
+        val flag=Intent.FLAG_GRANT_READ_URI_PERMISSION
+        var granted=false
+        return try {
+            grantUriPermission(target,uri,flag)
+            granted=true
+            val extras=Bundle().apply { putParcelable("source_uri",uri) }
+            val reply=contentResolver.call(
+                android.net.Uri.parse("content://com.dilekci.scanner.ai.pro.worldtv.inbox"),
+                "deliverApprovedM3u",null,extras)
+            if(reply==null) "Scanner aktarımı doğrulanamadı. İndirilen M3U korundu."
+            else if(reply.getBoolean("saved")) {
+                val accepted=reply.getInt("accepted")
+                val excluded=reply.getInt("excluded")
+                val state=if(reply.getBoolean("already_saved")) "zaten kayıtlı" else "gönderildi ve kaydedildi"
+                "Scanner: $state • $accepted onaylı kanal • $excluded kabul edilmeyen. Tarama başlatılmadı."
+            } else {
+                val reason=reply.getString("message") ?: "Alıcı kaydı tamamlamadı."
+                "Scanner'a gönderilmedi: $reason İndirilen M3U korundu."
             }
-            startActivityForResult(request,scannerTransferRequest)
-        } catch(e:android.content.ActivityNotFoundException) {
-            toast("IPTV Scanner AI Pro bulunamadı. M3U dosyası İndirilenler'de korundu.")
         } catch(e:Exception) {
-            toast("Scanner'a dosya gönderilemedi. M3U dosyası İndirilenler'de korundu.")
+            "Scanner aktarımı doğrulanamadı. Güncel Scanner'ı kontrol edin. İndirilen M3U korundu."
+        } finally {
+            if(granted) runCatching { revokeUriPermission(target,uri,flag) }
         }
-    }
-
-    private fun queueScannerTransfer(result:AiResult) {
-        val uri=result.scannerTransferUri
-        if(uri==null) {
-            if(result.downloadsSaved>0)
-                toast("Tek aktarım listesi hazırlanamadı. M3U dosyaları İndirilenler'de korundu.")
-            return
-        }
-        pendingScannerTransfer=uri
-        launchPendingScannerTransfer()
     }
 
     private fun aiScanSources(command:AiCommand,jobs:List<AiScanJob>,warnings:Int,countries:List<String>,nextCursor:Int?) {
@@ -2424,7 +2416,12 @@ class MainActivity : Activity() {
                 val newCount=items.count { aiSourceHash(it.url) !in previous }
                 // Never submit separate source files as multiple Scanner jobs.
                 val scannerUri=combinedTransferUri ?: singleSourceUri
-                AiResult(command,items,file,scanned,failed,fresh,warnings,downloadsSaved,downloadsFailed,newCount,attempted.toList(),readDomains.size,readCatalogs.toList(),failedCatalogs.toList(),scannerUri)
+                val transferReport=when {
+                    scannerUri!=null -> transferM3uWithoutOpeningScanner(scannerUri)
+                    downloadsSaved>0 -> "Scanner'a gönderilmedi: tek aktarım listesi hazırlanamadı. Dosyalar İndirilenler'de korundu."
+                    else -> "Scanner'a gönderilecek yeni M3U dosyası yok."
+                }
+                AiResult(command,items,file,scanned,failed,fresh,warnings,downloadsSaved,downloadsFailed,newCount,attempted.toList(),readDomains.size,readCatalogs.toList(),failedCatalogs.toList(),transferReport)
             }
             runOnUiThread {
                 aiBusy=false
@@ -2436,7 +2433,6 @@ class MainActivity : Activity() {
                         aiResult=value
                         if(category==iptvTrial && screen==null) aiShowResult()
                         else toast("AI araması tamamlandı • ${value.items.size} kanal")
-                        queueScannerTransfer(value)
                     }
                 }
             }
@@ -2457,7 +2453,7 @@ class MainActivity : Activity() {
         val failuresText=if(result.failedCatalogs.isEmpty()) "" else "Başarısız kataloglar: "+result.failedCatalogs.take(8).joinToString(", ")+"\n"
         val diversity=if(result.readCatalogs.isEmpty()) "Yerleşik kataloglar okunamadı.\n" else "Okunan kataloglar (${result.readCatalogs.size}): ${result.readCatalogs.joinToString(", ")}\n"
         val b=AlertDialog.Builder(this).setTitle("AI • ${aiScopeName(result.command.country)}")
-            .setMessage("$scope${result.items.size} benzersiz aday kanal\n${result.newChannels} yeni • ${result.items.size-result.newChannels} önceki indirmelerde kayıtlı\n${result.scanned} ülke-kaynak taraması başarılı • ${result.failed} başarısız\n${result.sourceDomains} farklı kaynak alanı\n$diversity$failuresText${result.freshSources} ilk kez taranan kaynak • ${result.discoveryWarnings} keşif hatası\n$downloadStatus\n$details\nYayınların çalışması ve izin durumu ayrıca kontrol edilmelidir.")
+            .setMessage("$scope${result.items.size} benzersiz aday kanal\n${result.newChannels} yeni • ${result.items.size-result.newChannels} önceki indirmelerde kayıtlı\n${result.scanned} ülke-kaynak taraması başarılı • ${result.failed} başarısız\n${result.sourceDomains} farklı kaynak alanı\n$diversity$failuresText${result.freshSources} ilk kez taranan kaynak • ${result.discoveryWarnings} keşif hatası\n$downloadStatus\n\n${result.scannerTransferReport}\n\n$details\nYayınların çalışması ve izin durumu ayrıca kontrol edilmelidir.")
             .setNegativeButton("Kapat",null)
         if(result.file!=null) b.setPositiveButton("IPTV Deneme'ye ekle") { _,_ -> aiImportResult(result) }
             .setNeutralButton("M3U dosyasını dışa aktar") { _,_ ->
@@ -4651,13 +4647,7 @@ class MainActivity : Activity() {
     }
     private fun pickFile(request:Int=501) { try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="*/*" },request) } catch(e:Exception) { toast("Dosya seçici bulunamadı") } }
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?) {
-        super.onActivityResult(requestCode,resultCode,data)
-        if(requestCode==scannerTransferRequest) {
-            if(resultCode==RESULT_OK) toast("Scanner M3U dosyasını kuyruğa aldı.")
-            else toast("Scanner aktarımı onaylanmadı. İndirilen dosya korundu.")
-            return
-        }
-        if(requestCode==520) { aiExportResult(resultCode,data); return }; if(requestCode==521) { aiScannerInventoryResult(resultCode,data); return }; if(requestCode==522) { reviewInventoryResult(resultCode,data); return }; if(requestCode==523) { sharedReviewSummaryResult(resultCode,data); return }; if(requestCode==524) { scannerDirectSummaryResult(resultCode,data); return }; if(requestCode !in 501..512) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy || trialBusy) { toast("Liste yükleniyor"); return }; busy=true
+        super.onActivityResult(requestCode,resultCode,data); if(requestCode==520) { aiExportResult(resultCode,data); return }; if(requestCode==521) { aiScannerInventoryResult(resultCode,data); return }; if(requestCode==522) { reviewInventoryResult(resultCode,data); return }; if(requestCode==523) { sharedReviewSummaryResult(resultCode,data); return }; if(requestCode==524) { scannerDirectSummaryResult(resultCode,data); return }; if(requestCode !in 501..512) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy || trialBusy) { toast("Liste yükleniyor"); return }; busy=true
         val manualCountry=if(requestCode==502) pendingWorldCountry else null; pendingWorldCountry=null
         val progress=importStatus("M3U dosyası yükleniyor...")
         Thread { try { val filename=contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use { c -> if(c.moveToFirst()) c.getString(0) else null } ?: "M3U dosyası"
@@ -4787,12 +4777,7 @@ class MainActivity : Activity() {
     }
     private fun scheduleSaver() { idleHandler.removeCallbacks(idleTask); if(resumed) idleHandler.postDelayed(idleTask,300000L) }
     private fun dismissSaver() { saver?.let { it.background=null; (it.parent as? ViewGroup)?.removeView(it) }; saver=null }
-    override fun onResume() {
-        super.onResume()
-        resumed=true
-        scheduleSaver()
-        launchPendingScannerTransfer()
-    }
+    override fun onResume() { super.onResume(); resumed=true; scheduleSaver() }
     override fun onWindowFocusChanged(hasFocus:Boolean) { super.onWindowFocusChanged(hasFocus); if(hasFocus) scheduleSaver() else { idleHandler.removeCallbacks(idleTask); dismissSaver() } }
     override fun onUserInteraction() { super.onUserInteraction(); scheduleSaver() }
     override fun onPause() { resumed=false; officialLiveDialog?.dismiss(); dismissStartup(); idleHandler.removeCallbacks(idleTask); dismissSaver(); wakeKey=-1; saveMoviePosition(); super.onPause() }
