@@ -1,4 +1,3 @@
-
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-feature
@@ -10,6 +9,10 @@
         android:required="false" />
 
     <uses-permission android:name="android.permission.INTERNET" />
+
+    <queries>
+        <provider android:authorities="com.dilekci.scanner.ai.pro.worldtv.inbox" />
+    </queries>
 
     <application
         android:allowBackup="true"
