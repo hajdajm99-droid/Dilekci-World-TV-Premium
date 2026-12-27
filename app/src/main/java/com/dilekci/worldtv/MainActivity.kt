@@ -3992,7 +3992,7 @@ class MainActivity : Activity() {
     }
     private fun portableAvailable():Boolean {
         if(android.os.Build.VERSION.SDK_INT<26) { toast("Şifreli yedekleme Android 8 ve üzerini gerektirir"); return false }
-        if(busy || trialBusy || aiBusy || cacheSyncing || inspectingReviewInventory || readingSharedReviewSummary) {
+        if(busy || trialBusy || aiBusy || cacheSyncing || inspectingReviewInventory || readingSharedReviewSummary || automaticBackupLock.get()) {
             toast("Devam eden işlemin bitmesini bekleyin"); return false
         }
         return true
@@ -4090,6 +4090,248 @@ class MainActivity : Activity() {
         portablePassword(uri,requestCode==530)
     }
 
+    // Opt-in automatic encrypted document backups. No cloud credentials or storage permissions
+    // beyond the user-selected Android document tree. Every successful generation is a new file.
+    private companion object {
+        val automaticBackupLock=java.util.concurrent.atomic.AtomicBoolean(false)
+    }
+    private val automaticPrefs get()=getSharedPreferences("worldtv_automatic_backup_v1",MODE_PRIVATE)
+    private val automaticHandler=android.os.Handler(android.os.Looper.getMainLooper())
+    private val automaticTick=object:Runnable {
+        override fun run() {
+            if(!resumed || isFinishing || isDestroyed) return
+            if(automaticPrefs.getBoolean("enabled",false)) automaticStart(false)
+            automaticHandler.postDelayed(this,60000L)
+        }
+    }
+    private fun automaticSchedule() {
+        automaticHandler.removeCallbacks(automaticTick)
+        if(resumed) automaticHandler.postDelayed(automaticTick,15000L)
+    }
+    private fun automaticReady():Boolean =
+        android.os.Build.VERSION.SDK_INT>=26 && !busy && !trialBusy && !aiBusy &&
+            !cacheSyncing && !inspectingReviewInventory && !readingSharedReviewSummary &&
+            !portableRestoreState.getBoolean("pending",false)
+    private fun automaticKey(create:Boolean):javax.crypto.SecretKey {
+        val alias="dilekci.worldtv.automaticbackup.aes.v1"
+        val store=java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val existing=store.getKey(alias,null) as? javax.crypto.SecretKey
+        if(existing!=null) return existing
+        if(!create) throw java.io.IOException()
+        val gen=javax.crypto.KeyGenerator.getInstance("AES","AndroidKeyStore")
+        gen.init(android.security.keystore.KeyGenParameterSpec.Builder(alias,
+            android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256).setRandomizedEncryptionRequired(true).build())
+        return gen.generateKey()
+    }
+    private fun automaticSeal(password:CharArray,folder:String):String {
+        val buffer=Charsets.UTF_8.encode(java.nio.CharBuffer.wrap(password))
+        val plain=ByteArray(buffer.remaining()).also { buffer.get(it) }
+        if(buffer.hasArray()) buffer.array().fill(0)
+        try {
+            val cipher=javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE,automaticKey(true))
+            cipher.updateAAD(folder.toByteArray(Charsets.UTF_8))
+            val encrypted=cipher.doFinal(plain)
+            return try { android.util.Base64.encodeToString(cipher.iv,android.util.Base64.NO_WRAP)+":"+
+                android.util.Base64.encodeToString(encrypted,android.util.Base64.NO_WRAP) }
+            finally { encrypted.fill(0) }
+        } finally { plain.fill(0) }
+    }
+    private fun automaticOpen(value:String,folder:String):CharArray {
+        val parts=value.split(':',limit=2)
+        if(parts.size!=2) throw java.io.IOException()
+        val iv=android.util.Base64.decode(parts[0],android.util.Base64.NO_WRAP)
+        val encrypted=android.util.Base64.decode(parts[1],android.util.Base64.NO_WRAP)
+        val cipher=javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(javax.crypto.Cipher.DECRYPT_MODE,automaticKey(false),javax.crypto.spec.GCMParameterSpec(128,iv))
+        cipher.updateAAD(folder.toByteArray(Charsets.UTF_8))
+        val plain=try { cipher.doFinal(encrypted) } finally { encrypted.fill(0) }
+        return try {
+            val buffer=Charsets.UTF_8.decode(java.nio.ByteBuffer.wrap(plain))
+            try { CharArray(buffer.remaining()).also { buffer.get(it) } }
+            finally { if(buffer.hasArray()) buffer.array().fill('\u0000') }
+        } finally { plain.fill(0) }
+    }
+    private fun automaticDigest(bytes:ByteArray):String =
+        android.util.Base64.encodeToString(java.security.MessageDigest.getInstance("SHA-256").digest(bytes),android.util.Base64.NO_WRAP)
+    private fun automaticGrant(folder:android.net.Uri):Boolean =
+        contentResolver.persistedUriPermissions.any { it.uri==folder && it.isReadPermission && it.isWritePermission }
+    private fun automaticHistory():List<String> = runCatching {
+        val a=JSONArray(automaticPrefs.getString("history","[]") ?: "[]")
+        (0 until minOf(a.length(),2)).map { a.getString(it) }
+    }.getOrDefault(emptyList())
+    private fun automaticStatus():String {
+        val enabled=automaticPrefs.getBoolean("enabled",false)
+        val time=automaticPrefs.getLong("last",0L)
+        val date=if(time>0L) java.text.SimpleDateFormat("dd.MM.yyyy HH:mm",Locale.ROOT).format(java.util.Date(time)) else "Henüz yok"
+        val state=if(automaticBackupLock.get()) "Yedekleme devam ediyor" else if(enabled) "Otomatik yedekleme açık" else "Otomatik yedekleme kapalı"
+        val error=automaticPrefs.getString("error","").orEmpty()
+        return state+"\nSon doğrulanan yedek: "+date+
+            (if(error.isNotEmpty()) "\nSon işlem: "+error else "")+
+            "\nUygulama açıkken yaklaşık dakikada bir değişiklik kontrol edilir. İki doğrulanan otomatik nesil saklanır. Uygulamayı silmeden önce Şimdi yedekle ile son kaydı doğrulayın."
+    }
+    private fun automaticMenu() {
+        val panel=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(16),dp(8),dp(16),dp(8)) }
+        panel.addView(text(automaticStatus()).apply { textSize=16f; setTextColor(android.graphics.Color.WHITE) })
+        val dialog=AlertDialog.Builder(this).setTitle("Otomatik yedekleme ve geri yükleme")
+            .setView(ScrollView(this).apply { addView(panel) }).setNegativeButton("Kapat",null).create()
+        fun add(label:String,action:()->Unit) {
+            panel.addView(Button(this).apply { text=label; isAllCaps=false; setOnClickListener { dialog.dismiss(); action() } })
+        }
+        add("Yedek klasörünü ve parolayı ayarla") { automaticPickFolder() }
+        val configured=automaticPrefs.contains("folder") && automaticPrefs.contains("secret")
+        if(configured) {
+            add("Şimdi yedekle") { automaticStart(true) }
+            if(automaticPrefs.getBoolean("enabled",false))
+                add("Otomatik yedeklemeyi kapat") {
+                    if(automaticBackupLock.get()) toast("Yedekleme bitince tekrar deneyin")
+                    else if(automaticPrefs.edit().putBoolean("enabled",false).commit()) toast("Otomatik yedekleme kapatıldı; dosyalar korundu")
+                    else toast("Ayar kaydedilemedi")
+                }
+            else add("Otomatik yedeklemeyi aç") { automaticStart(true,enableOnSuccess=true) }
+            add("Yedek parolasını değiştir") {
+                if(!portableAvailable()) return@add
+                val folder=android.net.Uri.parse(automaticPrefs.getString("folder","").orEmpty())
+                if(!automaticGrant(folder)) toast("Önce yedek klasörünü yeniden seçin")
+                else automaticPassword(folder)
+            }
+        }
+        add("Yedeği geri yükle") { portablePick(false) }
+        dialog.show()
+    }
+    private fun automaticPickFolder() {
+        if(!portableAvailable()) return
+        AlertDialog.Builder(this).setTitle("Kalıcı yedek klasörü")
+            .setMessage("Uygulama dışındaki özel bir klasörü bir kez seçin. Dosyalar yalnızca izin verdiğiniz klasörde tutulur. Bu klasör diğer cihazda da erişilebilir olmalı; bulut klasörü dosya seçicide sunulmuyorsa mevcut manuel yedekleme kullanılabilir. Eski manuel yedekler silinmez.")
+            .setPositiveButton("Klasör seç") { _,_ ->
+                if(!portableAvailable()) return@setPositiveButton
+                try {
+                    startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
+                    },532)
+                } catch(e:Exception) { toast("Bu cihazda klasör seçici açılamadı; manuel yedek kullanılabilir") }
+            }.setNegativeButton("İptal",null).show()
+    }
+    private fun automaticFolderResult(resultCode:Int,data:Intent?) {
+        if(resultCode!=RESULT_OK) return
+        val returned=data ?: return
+        val folder=returned.data ?: return
+        if(!portableAvailable()) return
+        try {
+            val flags=returned.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            if(flags!=(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)) throw java.io.IOException()
+            contentResolver.takePersistableUriPermission(folder,flags)
+            if(!automaticGrant(folder) || !android.provider.DocumentsContract.isTreeUri(folder)) throw java.io.IOException()
+            automaticPassword(folder)
+        } catch(e:Exception) { toast("Kalıcı klasör izni alınamadı; manuel yedek kullanılabilir") }
+    }
+    private fun automaticPassword(folder:android.net.Uri) {
+        if(!portableAvailable()) return
+        val box=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(20),0,dp(20),0) }
+        fun field(label:String)=EditText(this).apply {
+            hint=label; setSingleLine(true); isSaveEnabled=false
+            inputType=android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            filters=arrayOf<android.text.InputFilter>(android.text.InputFilter.LengthFilter(128))
+            if(android.os.Build.VERSION.SDK_INT>=26) importantForAutofill=View.IMPORTANT_FOR_AUTOFILL_NO
+        }
+        val first=field("Yedek parolası (en az 12 karakter)")
+        val second=field("Parolayı yeniden girin")
+        box.addView(first); box.addView(second)
+        val dialog=AlertDialog.Builder(this).setTitle("Otomatik yedekleme parolası")
+            .setMessage("Parola bu cihazda anahtar kasasıyla şifreli tutulur. Yeni kurulumda yedek dosyasını seçip ilgili parolayı yeniden girin. Eski dosyalar önceki parolalarını korur.")
+            .setView(box).setNegativeButton("İptal",null).setPositiveButton("Kaydet ve yedekle",null).create()
+        dialog.setOnDismissListener { first.text.clear(); second.text.clear() }
+        dialog.show(); dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val password=CharArray(first.text.length) { first.text[it] }
+            if(password.size<12 || second.text.length!=password.size || !password.indices.all { password[it]==second.text[it] }) {
+                password.fill('\u0000'); first.error="En az 12 karakter ve eşleşen iki parola girin"
+            } else {
+                dialog.dismiss()
+                automaticStart(true,folder,password,true)
+            }
+        }
+    }
+    private fun automaticStart(manual:Boolean,newFolder:android.net.Uri?=null,newPassword:CharArray?=null,enableOnSuccess:Boolean=false) {
+        if(!automaticReady() || !automaticBackupLock.compareAndSet(false,true)) {
+            newPassword?.fill('\u0000')
+            if(manual) toast("Devam eden işlemin bitmesini bekleyin")
+            return
+        }
+        if(manual) toast("Yedek hazırlanıyor...")
+        Thread {
+            var password:CharArray?=newPassword
+            var snapshot:ByteArray?=null
+            var created:android.net.Uri?=null
+            var committed=false
+            var result:String?=null
+            try {
+                val prefs=automaticPrefs
+                val folder=newFolder ?: android.net.Uri.parse(prefs.getString("folder","").orEmpty())
+                val folderText=folder.toString()
+                if(!automaticGrant(folder) || !android.provider.DocumentsContract.isTreeUri(folder)) throw java.io.IOException()
+                val wrapped=if(newPassword!=null) automaticSeal(newPassword,folderText) else prefs.getString("secret",null) ?: throw java.io.IOException()
+                val pass=password ?: automaticOpen(wrapped,folderText).also { password=it }
+                val data=portableSnapshot().also { snapshot=it }
+                val digest=automaticDigest(data)
+                val sameFolder=prefs.getString("folder",null)==folderText
+                val existing=if(sameFolder) automaticHistory() else emptyList()
+                if(!manual && sameFolder && existing.isNotEmpty() && digest==prefs.getString("digest",null)) {
+                    // If the newest generation vanished, create a replacement despite unchanged data.
+                    val present=runCatching {
+                        contentResolver.query(android.net.Uri.parse(existing.first()),
+                            arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID),null,null,null)
+                            ?.use { it.moveToFirst() } ?: false
+                    }.getOrDefault(false)
+                    if(present) return@Thread
+                }
+                val parent=android.provider.DocumentsContract.buildDocumentUriUsingTree(folder,
+                    android.provider.DocumentsContract.getTreeDocumentId(folder))
+                val stamp=java.text.SimpleDateFormat("yyyyMMdd_HHmmss",Locale.ROOT).format(java.util.Date())
+                val filename="Dilekci_WorldTV_Auto_"+stamp+"_"+java.util.UUID.randomUUID().toString().take(12)+".dwtbackup"
+                val header=portableMagic+ByteArray(28).also { java.security.SecureRandom().nextBytes(it) }
+                val encrypted=portableCipher(javax.crypto.Cipher.ENCRYPT_MODE,pass,header).doFinal(data)
+                try {
+                    val target=android.provider.DocumentsContract.createDocument(contentResolver,parent,"application/octet-stream",filename)
+                        ?: throw java.io.IOException()
+                    created=target
+                    contentResolver.openOutputStream(target,"wt")?.use { it.write(header); it.write(encrypted); it.flush() } ?: throw java.io.IOException()
+                    val check=portableReadEncrypted(target,pass)
+                    try { if(!java.security.MessageDigest.isEqual(data,check)) throw PortableInvalid() }
+                    finally { check.fill(0) }
+                    val history=listOf(target.toString())+existing
+                    val editor=prefs.edit().putString("folder",folderText).putString("secret",wrapped)
+                        .putString("history",JSONArray(history.take(2)).toString()).putString("digest",digest)
+                        .putLong("last",System.currentTimeMillis()).remove("error")
+                    if(enableOnSuccess) editor.putBoolean("enabled",true)
+                    if(!editor.commit()) throw java.io.IOException()
+                    committed=true
+                    // Prune only generations previously created by this installation, after verification.
+                    for(old in history.drop(2)) {
+                        runCatching { android.provider.DocumentsContract.deleteDocument(contentResolver,android.net.Uri.parse(old)) }
+                    }
+                    if(manual) result="Şifreli otomatik yedek oluşturuldu ve doğrulandı"
+                } finally { encrypted.fill(0) }
+            } catch(e:Exception) {
+                if(!committed) created?.let { runCatching { android.provider.DocumentsContract.deleteDocument(contentResolver,it) } }
+                result=when(e) {
+                    is PortableLimit -> "Yedek boyut sınırını aştı; önceki yedek korundu"
+                    is PocketSecretUnavailable -> "AI anahtarı açılamadı; önceki yedek korundu"
+                    else -> "Yedek tamamlanamadı. Klasör izni ve depolamayı kontrol edin; önceki yedek korunur."
+                }
+                automaticPrefs.edit().putString("error",result).apply()
+            } finally {
+                password?.fill('\u0000'); snapshot?.fill(0)
+                automaticBackupLock.set(false)
+                if(manual && result!=null) runOnUiThread { if(!isFinishing && !isDestroyed) toast(result ?: "") }
+            }
+        }.start()
+    }
+
     private fun renderSettings(row:LinearLayout) {
         binding.contentTitle.text="DİLEKÇİ WORLD TV PREMIUM"; binding.contentDescription.text="Uygulama ve sistem bilgi merkezi"
         val l=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }; val r=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
@@ -4100,6 +4342,7 @@ class MainActivity : Activity() {
         l.addView(item("IPTV liste yönetimi",16f) { showSettingsLists(r) })
         l.addView(item("🔐 Şifreli yedek oluştur",16f) { portablePick(true) })
         l.addView(item("📂 Şifreli yedeği geri yükle",16f) { portablePick(false) })
+        l.addView(item("🔄 Otomatik yedekleme ve geri yükleme",16f) { automaticMenu() })
         showSystemInfo(r)
     }
     private var settingsRequest=0L
@@ -5075,7 +5318,7 @@ class MainActivity : Activity() {
     }
     private fun pickFile(request:Int=501) { try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="*/*" },request) } catch(e:Exception) { toast("Dosya seçici bulunamadı") } }
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?) {
-        super.onActivityResult(requestCode,resultCode,data); if(requestCode==530 || requestCode==531) { portableDocumentResult(requestCode,resultCode,data); return }; if(requestCode==520) { aiExportResult(resultCode,data); return }; if(requestCode==521) { aiScannerInventoryResult(resultCode,data); return }; if(requestCode==522) { reviewInventoryResult(resultCode,data); return }; if(requestCode==523) { sharedReviewSummaryResult(resultCode,data); return }; if(requestCode==524) { scannerDirectSummaryResult(resultCode,data); return }; if(requestCode !in 501..512) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy || trialBusy) { toast("Liste yükleniyor"); return }; busy=true
+        super.onActivityResult(requestCode,resultCode,data); if(requestCode==532) { automaticFolderResult(resultCode,data); return }; if(requestCode==530 || requestCode==531) { portableDocumentResult(requestCode,resultCode,data); return }; if(requestCode==520) { aiExportResult(resultCode,data); return }; if(requestCode==521) { aiScannerInventoryResult(resultCode,data); return }; if(requestCode==522) { reviewInventoryResult(resultCode,data); return }; if(requestCode==523) { sharedReviewSummaryResult(resultCode,data); return }; if(requestCode==524) { scannerDirectSummaryResult(resultCode,data); return }; if(requestCode !in 501..512) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy || trialBusy) { toast("Liste yükleniyor"); return }; busy=true
         val manualCountry=if(requestCode==502) pendingWorldCountry else null; pendingWorldCountry=null
         val progress=importStatus("M3U dosyası yükleniyor...")
         Thread { try { val filename=contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use { c -> if(c.moveToFirst()) c.getString(0) else null } ?: "M3U dosyası"
@@ -5205,10 +5448,10 @@ class MainActivity : Activity() {
     }
     private fun scheduleSaver() { idleHandler.removeCallbacks(idleTask); if(resumed) idleHandler.postDelayed(idleTask,300000L) }
     private fun dismissSaver() { saver?.let { it.background=null; (it.parent as? ViewGroup)?.removeView(it) }; saver=null }
-    override fun onResume() { super.onResume(); resumed=true; scheduleSaver() }
+    override fun onResume() { super.onResume(); resumed=true; scheduleSaver(); automaticSchedule() }
     override fun onWindowFocusChanged(hasFocus:Boolean) { super.onWindowFocusChanged(hasFocus); if(hasFocus) scheduleSaver() else { idleHandler.removeCallbacks(idleTask); dismissSaver() } }
     override fun onUserInteraction() { super.onUserInteraction(); scheduleSaver() }
-    override fun onPause() { resumed=false; officialLiveDialog?.dismiss(); dismissStartup(); idleHandler.removeCallbacks(idleTask); dismissSaver(); wakeKey=-1; saveMoviePosition(); super.onPause() }
+    override fun onPause() { resumed=false; automaticHandler.removeCallbacks(automaticTick); officialLiveDialog?.dismiss(); dismissStartup(); idleHandler.removeCallbacks(idleTask); dismissSaver(); wakeKey=-1; saveMoviePosition(); super.onPause() }
     override fun onTrimMemory(level:Int) { super.onTrimMemory(level); if(level>=10) { posterPool.queue.clear(); posterCache.evictAll() } }
     private inner class GlobeArt(private val animated:Boolean):android.graphics.drawable.Drawable() {
         private val paint=android.graphics.Paint(3)
@@ -5277,7 +5520,7 @@ class MainActivity : Activity() {
             if(event.action==KeyEvent.ACTION_DOWN) when(event.keyCode) { KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT -> { side(); return true }; KeyEvent.KEYCODE_BACK -> { if(panel!=null) hideSide() else { closeVideo(); render(); if(homeVisible) { homeGrid?.requestFocus() ?: right?.requestFocus() } else binding.sectionContainer.getChildAt(categories.indexOf(category)+1)?.requestFocus() }; return true } }
         }; return super.dispatchKeyEvent(event)
     }
-    override fun onDestroy() { officialLiveDialog?.dismiss(); dismissStartup(); idleHandler.removeCallbacksAndMessages(null); dismissSaver(); cancelSectionQueries(); sectionWorker.shutdownNow(); listWorker.shutdownNow(); trialPrefetchWorker.shutdownNow(); posterPool.shutdownNow(); posterCache.evictAll(); closeVideo(); super.onDestroy() }
+    override fun onDestroy() { automaticHandler.removeCallbacksAndMessages(null); officialLiveDialog?.dismiss(); dismissStartup(); idleHandler.removeCallbacksAndMessages(null); dismissSaver(); cancelSectionQueries(); sectionWorker.shutdownNow(); listWorker.shutdownNow(); trialPrefetchWorker.shutdownNow(); posterPool.shutdownNow(); posterCache.evictAll(); closeVideo(); super.onDestroy() }
 
     private val dbHelper by lazy {
         object: android.database.sqlite.SQLiteOpenHelper(this, "dilekci_trial_v2.db", null, 1) {
