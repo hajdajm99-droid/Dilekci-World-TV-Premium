@@ -4091,11 +4091,15 @@ class MainActivity : Activity() {
     }
 
     // Opt-in automatic encrypted document backups. No cloud credentials or storage permissions
-    // beyond the user-selected Android document tree. Every successful generation is a new file.
+    // beyond a user-selected Android document tree or the app's own MediaStore Downloads files.
+    // Every successful generation is a new file; no broad storage or cloud-account permission.
     private companion object {
         val automaticBackupLock=java.util.concurrent.atomic.AtomicBoolean(false)
     }
     private val automaticPrefs get()=getSharedPreferences("worldtv_automatic_backup_v1",MODE_PRIVATE)
+    private val automaticDeviceFolder=android.net.Uri.parse("dilekci-backup://device/downloads")
+    private val automaticDevicePath get()=android.os.Environment.DIRECTORY_DOWNLOADS+"/Dilekci_WorldTV_Yedekler/"
+    private fun automaticIsDevice(folder:android.net.Uri):Boolean=folder==automaticDeviceFolder
     private val automaticHandler=android.os.Handler(android.os.Looper.getMainLooper())
     private val automaticTick=object:Runnable {
         override fun run() {
@@ -4158,7 +4162,48 @@ class MainActivity : Activity() {
     private fun automaticDigest(bytes:ByteArray):String =
         android.util.Base64.encodeToString(java.security.MessageDigest.getInstance("SHA-256").digest(bytes),android.util.Base64.NO_WRAP)
     private fun automaticGrant(folder:android.net.Uri):Boolean =
-        contentResolver.persistedUriPermissions.any { it.uri==folder && it.isReadPermission && it.isWritePermission }
+        if(automaticIsDevice(folder)) android.os.Build.VERSION.SDK_INT>=29
+        else contentResolver.persistedUriPermissions.any { it.uri==folder && it.isReadPermission && it.isWritePermission }
+    private fun automaticCreateTarget(folder:android.net.Uri,filename:String):android.net.Uri {
+        if(automaticIsDevice(folder)) {
+            if(android.os.Build.VERSION.SDK_INT<29) throw java.io.IOException()
+            val values=android.content.ContentValues().apply {
+                put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,filename)
+                put(android.provider.MediaStore.MediaColumns.MIME_TYPE,"application/octet-stream")
+                put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH,automaticDevicePath)
+                put(android.provider.MediaStore.MediaColumns.IS_PENDING,1)
+            }
+            return contentResolver.insert(android.provider.MediaStore.Downloads.getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY),values)
+                ?: throw java.io.IOException()
+        }
+        val parent=android.provider.DocumentsContract.buildDocumentUriUsingTree(folder,
+            android.provider.DocumentsContract.getTreeDocumentId(folder))
+        return android.provider.DocumentsContract.createDocument(contentResolver,parent,"application/octet-stream",filename)
+            ?: throw java.io.IOException()
+    }
+    private fun automaticPublishDevice(uri:android.net.Uri) {
+        if(android.os.Build.VERSION.SDK_INT<29) throw java.io.IOException()
+        val values=android.content.ContentValues().apply { put(android.provider.MediaStore.MediaColumns.IS_PENDING,0) }
+        if(contentResolver.update(uri,values,null,null)!=1) throw java.io.IOException()
+    }
+    private fun automaticOwnedDeviceFile(uri:android.net.Uri):Boolean {
+        if(android.os.Build.VERSION.SDK_INT<29 || uri.authority!="media") return false
+        return runCatching {
+            contentResolver.query(uri,arrayOf(android.provider.MediaStore.MediaColumns.DISPLAY_NAME,
+                android.provider.MediaStore.MediaColumns.RELATIVE_PATH),null,null,null)?.use { c ->
+                c.moveToFirst() && c.getString(0).matches(Regex("Dilekci_WorldTV_Cihaz_[0-9]{8}_[0-9]{6}_[0-9a-f-]{12}\\.dwtbackup")) &&
+                    c.getString(1)==automaticDevicePath
+            } ?: false
+        }.getOrDefault(false)
+    }
+    private fun automaticDeleteTarget(uri:android.net.Uri,device:Boolean,justCreated:Boolean=false) {
+        runCatching {
+            if(device) {
+                // Never remove unrelated shared files. An older generation must match our dedicated path and filename.
+                if(uri.authority=="media" && (justCreated || automaticOwnedDeviceFile(uri))) contentResolver.delete(uri,null,null)
+            } else android.provider.DocumentsContract.deleteDocument(contentResolver,uri)
+        }
+    }
     private fun automaticHistory():List<String> = runCatching {
         val a=JSONArray(automaticPrefs.getString("history","[]") ?: "[]")
         (0 until minOf(a.length(),2)).map { a.getString(it) }
@@ -4169,7 +4214,12 @@ class MainActivity : Activity() {
         val date=if(time>0L) java.text.SimpleDateFormat("dd.MM.yyyy HH:mm",Locale.ROOT).format(java.util.Date(time)) else "Henüz yok"
         val state=if(automaticBackupLock.get()) "Yedekleme devam ediyor" else if(enabled) "Otomatik yedekleme açık" else "Otomatik yedekleme kapalı"
         val error=automaticPrefs.getString("error","").orEmpty()
-        return state+"\nSon doğrulanan yedek: "+date+
+        val destination=when(automaticPrefs.getString("folder",null)) {
+            automaticDeviceFolder.toString() -> "Cihaz / İndirilenler / Dilekci_WorldTV_Yedekler"
+            null -> "Henüz ayarlanmadı"
+            else -> "Seçilen klasör"
+        }
+        return state+"\nYedek konumu: "+destination+"\nSon doğrulanan yedek: "+date+
             (if(error.isNotEmpty()) "\nSon işlem: "+error else "")+
             "\nUygulama açıkken yaklaşık dakikada bir değişiklik kontrol edilir. İki doğrulanan otomatik nesil saklanır. Uygulamayı silmeden önce Şimdi yedekle ile son kaydı doğrulayın."
     }
@@ -4181,7 +4231,8 @@ class MainActivity : Activity() {
         fun add(label:String,action:()->Unit) {
             panel.addView(Button(this).apply { text=label; isAllCaps=false; setOnClickListener { dialog.dismiss(); action() } })
         }
-        add("Yedek klasörünü ve parolayı ayarla") { automaticPickFolder() }
+        if(android.os.Build.VERSION.SDK_INT>=29) add("Cihazda yedeklemeyi ayarla (Drive gerekmez)") { automaticDeviceSetup() }
+        add("İsteğe bağlı başka klasör seç") { automaticPickFolder() }
         val configured=automaticPrefs.contains("folder") && automaticPrefs.contains("secret")
         if(configured) {
             add("Şimdi yedekle") { automaticStart(true) }
@@ -4195,12 +4246,48 @@ class MainActivity : Activity() {
             add("Yedek parolasını değiştir") {
                 if(!portableAvailable()) return@add
                 val folder=android.net.Uri.parse(automaticPrefs.getString("folder","").orEmpty())
-                if(!automaticGrant(folder)) toast("Önce yedek klasörünü yeniden seçin")
+                if(!automaticGrant(folder)) toast("Önce yedek konumunu yeniden ayarlayın")
                 else automaticPassword(folder)
             }
         }
-        add("Yedeği geri yükle") { portablePick(false) }
+        add("Yedeği geri yükle") { automaticRestoreMenu() }
         dialog.show()
+    }
+    private fun automaticDeviceSetup() {
+        if(!portableAvailable()) return
+        if(android.os.Build.VERSION.SDK_INT<29) { toast("Cihazda otomatik yedek Android 10 ve üzerini gerektirir"); return }
+        AlertDialog.Builder(this).setTitle("Cihazda kalıcı şifreli yedek")
+            .setMessage("Yedekler İndirilenler / Dilekci_WorldTV_Yedekler klasöründe şifreli saklanır. Drive veya klasör seçme gerekmez. Önceki bulut ve manuel yedekler korunur. Yeni kurulumda Android dosya izinleri sıfırlanır; yedeği seçip parolanızı girmeniz gerekebilir. Başka cihaza aktarım otomatik değildir.")
+            .setPositiveButton("Parolayı ayarla") { _,_ -> automaticPassword(automaticDeviceFolder) }
+            .setNegativeButton("İptal",null).show()
+    }
+    private fun automaticRestoreMenu() {
+        if(!portableAvailable()) return
+        val history=automaticHistory()
+        val local=automaticPrefs.getString("folder",null)==automaticDeviceFolder.toString()
+        val candidates=if(local) history.mapNotNull { value ->
+            val uri=android.net.Uri.parse(value)
+            if(!automaticOwnedDeviceFile(uri)) null
+            else {
+                val name=runCatching {
+                    contentResolver.query(uri,arrayOf(android.provider.MediaStore.MediaColumns.DISPLAY_NAME),null,null,null)
+                        ?.use { if(it.moveToFirst()) it.getString(0) else null }
+                }.getOrNull()
+                if(name==null) null else uri to name
+            }
+        } else emptyList()
+        if(candidates.isEmpty()) { portablePick(false); return }
+        val labels=candidates.mapIndexed { i,pair -> (if(i==0) "Son yedek: " else "Önceki yedek: ")+pair.second }+
+            listOf("Başka bir yedek dosyası seç")
+        AlertDialog.Builder(this).setTitle("Şifreli yedeği seç")
+            .setItems(labels.toTypedArray()) { _,index ->
+                if(!portableAvailable()) return@setItems
+                if(index>=candidates.size) portablePick(false)
+                else AlertDialog.Builder(this).setTitle("Geri yükleme")
+                    .setMessage("Yalnızca kayıt veya kişisel ayar bulunmayan uygulamaya geri yüklenir. Mevcut kayıtlar otomatik silinmez.")
+                    .setPositiveButton("Devam") { _,_ -> portablePassword(candidates[index].first,false) }
+                    .setNegativeButton("İptal",null).show()
+            }.setNegativeButton("İptal",null).show()
     }
     private fun automaticPickFolder() {
         if(!portableAvailable()) return
@@ -4267,13 +4354,15 @@ class MainActivity : Activity() {
             var password:CharArray?=newPassword
             var snapshot:ByteArray?=null
             var created:android.net.Uri?=null
+            var createdOnDevice=false
             var committed=false
             var result:String?=null
             try {
                 val prefs=automaticPrefs
                 val folder=newFolder ?: android.net.Uri.parse(prefs.getString("folder","").orEmpty())
                 val folderText=folder.toString()
-                if(!automaticGrant(folder) || !android.provider.DocumentsContract.isTreeUri(folder)) throw java.io.IOException()
+                val device=automaticIsDevice(folder)
+                if(!automaticGrant(folder) || (!device && !android.provider.DocumentsContract.isTreeUri(folder))) throw java.io.IOException()
                 val wrapped=if(newPassword!=null) automaticSeal(newPassword,folderText) else prefs.getString("secret",null) ?: throw java.io.IOException()
                 val pass=password ?: automaticOpen(wrapped,folderText).also { password=it }
                 val data=portableSnapshot().also { snapshot=it }
@@ -4284,25 +4373,25 @@ class MainActivity : Activity() {
                     // If the newest generation vanished, create a replacement despite unchanged data.
                     val present=runCatching {
                         contentResolver.query(android.net.Uri.parse(existing.first()),
-                            arrayOf(android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID),null,null,null)
+                            arrayOf(if(device) android.provider.BaseColumns._ID else android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID),null,null,null)
                             ?.use { it.moveToFirst() } ?: false
                     }.getOrDefault(false)
                     if(present) return@Thread
                 }
-                val parent=android.provider.DocumentsContract.buildDocumentUriUsingTree(folder,
-                    android.provider.DocumentsContract.getTreeDocumentId(folder))
                 val stamp=java.text.SimpleDateFormat("yyyyMMdd_HHmmss",Locale.ROOT).format(java.util.Date())
-                val filename="Dilekci_WorldTV_Auto_"+stamp+"_"+java.util.UUID.randomUUID().toString().take(12)+".dwtbackup"
+                val filename=(if(device) "Dilekci_WorldTV_Cihaz_" else "Dilekci_WorldTV_Auto_")+stamp+"_"+java.util.UUID.randomUUID().toString().take(12)+".dwtbackup"
                 val header=portableMagic+ByteArray(28).also { java.security.SecureRandom().nextBytes(it) }
                 val encrypted=portableCipher(javax.crypto.Cipher.ENCRYPT_MODE,pass,header).doFinal(data)
                 try {
-                    val target=android.provider.DocumentsContract.createDocument(contentResolver,parent,"application/octet-stream",filename)
-                        ?: throw java.io.IOException()
+                    val target=automaticCreateTarget(folder,filename)
                     created=target
+                    createdOnDevice=device
                     contentResolver.openOutputStream(target,"wt")?.use { it.write(header); it.write(encrypted); it.flush() } ?: throw java.io.IOException()
                     val check=portableReadEncrypted(target,pass)
                     try { if(!java.security.MessageDigest.isEqual(data,check)) throw PortableInvalid() }
                     finally { check.fill(0) }
+                    // The local generation becomes visible to file managers only after authentication.
+                    if(device) automaticPublishDevice(target)
                     val history=listOf(target.toString())+existing
                     val editor=prefs.edit().putString("folder",folderText).putString("secret",wrapped)
                         .putString("history",JSONArray(history.take(2)).toString()).putString("digest",digest)
@@ -4312,12 +4401,12 @@ class MainActivity : Activity() {
                     committed=true
                     // Prune only generations previously created by this installation, after verification.
                     for(old in history.drop(2)) {
-                        runCatching { android.provider.DocumentsContract.deleteDocument(contentResolver,android.net.Uri.parse(old)) }
+                        automaticDeleteTarget(android.net.Uri.parse(old),device)
                     }
                     if(manual) result="Şifreli otomatik yedek oluşturuldu ve doğrulandı"
                 } finally { encrypted.fill(0) }
             } catch(e:Exception) {
-                if(!committed) created?.let { runCatching { android.provider.DocumentsContract.deleteDocument(contentResolver,it) } }
+                if(!committed) created?.let { automaticDeleteTarget(it,createdOnDevice,true) }
                 result=when(e) {
                     is PortableLimit -> "Yedek boyut sınırını aştı; önceki yedek korundu"
                     is PocketSecretUnavailable -> "AI anahtarı açılamadı; önceki yedek korundu"
