@@ -8,6 +8,7 @@ import android.view.*
 import android.widget.*
 import androidx.media3.common.*
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.ui.PlayerView
 import com.dilekci.worldtv.databinding.ActivityMainBinding
 import org.json.*
@@ -159,6 +160,28 @@ class MainActivity : Activity() {
     private var trialRefreshed = false
     private val retryHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var retryCount = 0
+    // Playback-only quality preference. Never changes channel records or access rules.
+    private val qualityHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var qualityMeter:DefaultBandwidthMeter? = null
+    private var qualitySession:SmartQualitySession? = null
+    private var qualityMessage = "Otomatik kalite"
+    private class SmartQualitySession(
+        val player:ExoPlayer,
+        val meter:DefaultBandwidthMeter,
+        val item:MediaItem,
+        val base:TrackSelectionParameters
+    ) {
+        val createdAt=android.os.SystemClock.elapsedRealtime()
+        var firstFrame=false
+        var stableSince=0L
+        var attemptStarted=0L
+        var bufferingSince=0L
+        var lastWeakSamples=0
+        var minimumBitrate=0L
+        var attempted=false
+        var active=false
+        var group:TrackGroup?=null
+    }
     private val tr = Locale("tr","TR")
     private val codes = Locale.getISOCountries().toSet()
     private val saved = mutableListOf<Channel>()
@@ -4794,6 +4817,119 @@ class MainActivity : Activity() {
         if(p.playWhenReady) { p.pause(); showPlaybackOverlay("⏸","Duraklatıldı") }
         else { p.play(); showPlaybackOverlay("▶","Oynatılıyor") }
     }
+    // Use ExoPlayer's original adaptive selection initially. Only try HD once the
+    // currently playing HLS stream has been stable and has sufficient headroom.
+    private fun clearSmartQuality() {
+        qualityHandler.removeCallbacksAndMessages(null)
+        val q=qualitySession
+        qualitySession=null
+        if(q!=null && q.active && player===q.player) {
+            q.active=false
+            try { q.player.trackSelectionParameters=q.base }
+            catch(e:Exception) { android.util.Log.w("WorldTVQuality","Quality reset failed",e) }
+        }
+        qualityMessage="Otomatik kalite"
+    }
+    private fun smartQualityFallback(q:SmartQualitySession,reason:String) {
+        if(qualitySession!==q || player!==q.player || !q.active) return
+        q.active=false
+        q.attempted=true
+        qualityMessage="Otomatik kalite • "+reason
+        try { q.player.trackSelectionParameters=q.base }
+        catch(e:Exception) { android.util.Log.w("WorldTVQuality","Quality fallback failed",e) }
+    }
+    private fun playbackQualityInfo(p:ExoPlayer):String {
+        val size=p.videoSize
+        val dims=if(size.width>0 && size.height>0) "${size.width} × ${size.height}" else "Henüz ölçülmedi"
+        val rate=qualityMeter?.bitrateEstimate ?: 0L
+        val network=if(rate>0) String.format(Locale.ROOT,"%.1f Mb/sn",rate/1000000.0) else "Henüz ölçülmedi"
+        return "Görüntü: $dims\nTahmini bağlantı: $network\n$qualityMessage"
+    }
+    private fun startSmartQuality(p:ExoPlayer,c:Channel) {
+        val meter=qualityMeter ?: return
+        if(playbackVod() || (!c.hls && android.net.Uri.parse(c.url).path?.endsWith(".m3u8",true)!=true)) return
+        val item=p.currentMediaItem ?: return
+        val base=p.trackSelectionParameters
+        // Respect pre-existing track overrides and constraints.
+        if(base.overrides.values.any { it.type==C.TRACK_TYPE_VIDEO }) return
+        val q=SmartQualitySession(p,meter,item,base)
+        qualitySession=q
+        qualityMessage="Otomatik kalite • HLS"
+        val check=object:Runnable {
+            override fun run() {
+                if(qualitySession!==q || player!==p || p.currentMediaItem!=q.item) return
+                try { checkSmartQuality(q) }
+                catch(e:Exception) {
+                    smartQualityFallback(q,"HD tercihi uygulanamadı")
+                    q.attempted=true
+                    android.util.Log.w("WorldTVQuality","Quality observation failed",e)
+                }
+                if(qualitySession===q && (!q.attempted || q.active)) qualityHandler.postDelayed(this,2000L)
+            }
+        }
+        qualityHandler.postDelayed(check,2000L)
+    }
+    private fun checkSmartQuality(q:SmartQualitySession) {
+        val p=q.player
+        val now=android.os.SystemClock.elapsedRealtime()
+        if(!resumed || !p.playWhenReady) {
+            q.stableSince=0L; q.bufferingSince=0L; q.lastWeakSamples=0
+            return
+        }
+        val height=p.videoSize.height
+        val estimate=q.meter.bitrateEstimate
+        if(q.active) {
+            if(p.playerError!=null || p.playbackState==Player.STATE_IDLE || p.playbackState==Player.STATE_ENDED) {
+                smartQualityFallback(q,"oynatma durumu"); return
+            }
+            if(p.playbackState==Player.STATE_READY && p.currentTracks.groups.none { it.type==C.TRACK_TYPE_VIDEO && it.mediaTrackGroup==q.group }) {
+                smartQualityFallback(q,"kalite seçenekleri değişti"); return
+            }
+            if(p.playbackState==Player.STATE_BUFFERING) {
+                if(q.bufferingSince==0L) q.bufferingSince=now
+                if(now-q.bufferingSince>=4000L) {
+                    smartQualityFallback(q,"tamponlama"); return
+                }
+            } else q.bufferingSince=0L
+            if(estimate>0L && estimate<q.minimumBitrate*3L/2L) q.lastWeakSamples++ else q.lastWeakSamples=0
+            if(q.lastWeakSamples>=2) {
+                smartQualityFallback(q,"bağlantı yavaşladı"); return
+            }
+            if(now-q.attemptStarted>=20000L && height<720) {
+                smartQualityFallback(q,"HD doğrulanamadı"); return
+            }
+            if(p.isPlaying && height>=720) qualityMessage="HD önceliği • HD çözünürlük ölçüldü"
+            return
+        }
+        if(q.attempted) return
+        if(now-q.createdAt>=90000L) { q.attempted=true; return }
+        if(!q.firstFrame || !p.isPlaying || p.playbackState!=Player.STATE_READY || height<=0) {
+            q.stableSince=0L; return
+        }
+        if(q.stableSince==0L) q.stableSince=now
+        if(now-q.stableSince<12000L) return
+        if(height>=720) { q.attempted=true; return }
+        if(p.totalBufferedDuration<5000L || estimate<=0L) return
+        val group=p.currentTracks.groups.firstOrNull { it.type==C.TRACK_TYPE_VIDEO && it.isSelected && it.isAdaptiveSupported } ?: return
+        val options=(0 until group.length).filter { i ->
+            val f=group.getTrackFormat(i)
+            group.isTrackSupported(i) && f.height in 720..1080 && f.width in 1..1920 &&
+                f.height>=q.base.minVideoHeight && f.width>=q.base.minVideoWidth &&
+                f.height<=q.base.maxVideoHeight && f.width<=q.base.maxVideoWidth &&
+                f.bitrate>0 && f.bitrate in q.base.minVideoBitrate..q.base.maxVideoBitrate &&
+                f.bitrate.toLong()*2L<=estimate
+        }
+        if(options.isEmpty()) return
+        // Retain adaptive selection among eligible HD variants when available.
+        q.attempted=true
+        q.active=true
+        q.group=group.mediaTrackGroup
+        q.minimumBitrate=options.minOf { group.getTrackFormat(it).bitrate.toLong() }
+        q.attemptStarted=now
+        qualityMessage="HD önceliği • deneniyor"
+        p.trackSelectionParameters=q.base.buildUpon()
+            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup,options)).build()
+    }
     private fun addTouchPlaybackControls(frame:FrameLayout,p:ExoPlayer,vod:Boolean) {
         if(!touchDevice) return
         val buttons=LinearLayout(this).apply {
@@ -4815,6 +4951,7 @@ class MainActivity : Activity() {
         }
         control("Oynat / Duraklat") { togglePlayback(p) }
         if(!vod) control("Liste") { if(panel==null) side() else hideSide() }
+        control("Kalite") { showPlaybackOverlay("ℹ",playbackQualityInfo(p)) }
         control("Kaydet") { saveTrial() }
         val scroll=HorizontalScrollView(this).apply {
             isFillViewport=false
@@ -4843,9 +4980,15 @@ class MainActivity : Activity() {
         val loadControl=androidx.media3.exoplayer.DefaultLoadControl.Builder()
             .setBufferDurationsMs(if(vod) 30000 else 20000,if(vod) 90000 else 60000,1500,if(vod) 6000 else 5000)
             .setTargetBufferBytes((if(vod) 64 else 40)*1024*1024).setPrioritizeTimeOverSizeThresholds(false).build()
-        val p=ExoPlayer.Builder(this).setLoadControl(loadControl).build(); player=p; pv.player=p
+        val meter=DefaultBandwidthMeter.Builder(this).build()
+        qualityMeter=meter
+        val p=ExoPlayer.Builder(this).setLoadControl(loadControl).setBandwidthMeter(meter).build(); player=p; pv.player=p
         p.addListener(object:Player.Listener {
+            override fun onRenderedFirstFrame() {
+                qualitySession?.takeIf { it.player===p && p.currentMediaItem==it.item }?.firstFrame=true
+            }
             override fun onIsPlayingChanged(isPlaying:Boolean) {
+                if(!isPlaying) qualitySession?.takeIf { it.player===p }?.stableSince=0L
                 if(isPlaying) {
                     confirmed=true
                     val item=p.currentMediaItem
@@ -4854,6 +4997,11 @@ class MainActivity : Activity() {
                 }
             }
             override fun onPlayerError(error:PlaybackException) {
+                qualitySession?.takeIf { it.player===p }?.let {
+                    it.stableSince=0L
+                    smartQualityFallback(it,"oynatıcı hatası")
+                    it.attempted=true
+                }
                 confirmed=false
                 retryHandler.removeCallbacksAndMessages(null)
                 if((error.errorCode in 2000..2002 || error.errorCode==PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) && retryCount<3 && p.playWhenReady) {
@@ -4875,9 +5023,15 @@ class MainActivity : Activity() {
         val c=playing.getOrNull(i) ?: return
         val p=player ?: return
         if(i==current && p.currentMediaItem?.localConfiguration?.uri?.toString()==c.url && p.playerError==null && p.playbackState!=Player.STATE_IDLE && p.playbackState!=Player.STATE_ENDED) { p.play(); return }
+        clearSmartQuality()
         saveMoviePosition(); current=i; if(playbackVod() && panel!=null) hideSide(); confirmed=false; retryCount=0; retryHandler.removeCallbacksAndMessages(null)
         val m=MediaItem.Builder().setUri(c.url); if(c.hls) m.setMimeType(MimeTypes.APPLICATION_M3U8)
-        try { p.apply { setMediaItem(m.build()); if(playbackVod()) { val pos=moviePrefs.getLong(c.url,0L); if(pos>0) seekTo(pos) }; prepare(); playWhenReady=true } } catch(e:Exception) { toast("Yayın açılamadı") }
+        try {
+            p.setMediaItem(m.build())
+            if(playbackVod()) { val pos=moviePrefs.getLong(c.url,0L); if(pos>0) p.seekTo(pos) }
+            startSmartQuality(p,c)
+            p.prepare(); p.playWhenReady=true
+        } catch(e:Exception) { clearSmartQuality(); toast("Yayın açılamadı") }
     }
     private fun side() {
         val f=screen ?: return; if(panel!=null) return; hidePlaybackOverlay()
@@ -4891,7 +5045,7 @@ class MainActivity : Activity() {
         val lv=channelList(playing) { i->play(i) }; p.addView(lv,LinearLayout.LayoutParams(-1,0,1f)); lv.requestFocus(); lv.setSelection(current)
     }
     private fun hideSide() { panel?.let { (it.parent as? FrameLayout)?.removeView(it) }; panel=null; screen?.requestFocus() }
-    private fun closeVideo() { hidePlaybackOverlay(); if(player!=null) saveMoviePosition(); retryHandler.removeCallbacksAndMessages(null); hideSide(); player?.release(); player=null; screen?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }; screen=null; playing=emptyList(); confirmed=false }
+    private fun closeVideo() { clearSmartQuality(); qualityMeter=null; hidePlaybackOverlay(); if(player!=null) saveMoviePosition(); retryHandler.removeCallbacksAndMessages(null); hideSide(); player?.release(); player=null; screen?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }; screen=null; playing=emptyList(); confirmed=false }
     private fun saveTrial() {
         if(busy) { toast("Liste işlemi devam ediyor"); return }
         if(category==favorites) { toast("Kanal zaten Favoriler bölümünde"); return }
@@ -5812,6 +5966,11 @@ class MainActivity : Activity() {
                 if(homeMenuOpen && (event.keyCode==KeyEvent.KEYCODE_DPAD_RIGHT || event.keyCode==KeyEvent.KEYCODE_BACK)) { toggleHomeMenu(false); return true }
                 if(!homeMenuOpen && event.keyCode==KeyEvent.KEYCODE_DPAD_LEFT && (homeGrid==null || (homeGrid?.selectedItemPosition ?: 0).coerceAtLeast(0)%6==0)) { toggleHomeMenu(true); return true }
             } else if(event.keyCode==KeyEvent.KEYCODE_BACK) { showHome(); return true }
+        }
+        if(screen!=null && (event.keyCode==KeyEvent.KEYCODE_INFO ||
+                (!touchDevice && !playbackVod() && panel==null && event.keyCode==KeyEvent.KEYCODE_DPAD_UP))) {
+            if(event.action==KeyEvent.ACTION_UP && !event.isCanceled) player?.let { showPlaybackOverlay("ℹ",playbackQualityInfo(it)) }
+            return true
         }
         if(screen!=null && playbackVod()) {
             val key=event.keyCode
