@@ -2639,6 +2639,82 @@ class MainActivity : Activity() {
         }.start()
     }
 
+    // Research-only publisher directory; never promotes an entry to a media source.
+    private var readingPublisherDirectory=false
+    private fun publisherDirectoryPrefs()=getSharedPreferences("publisher_directory_reference_v1",MODE_PRIVATE)
+    private fun showPublisherDirectory() {
+        if(isFinishing || isDestroyed) return
+        val saved=publisherDirectoryPrefs().getString("report","").orEmpty()
+        AlertDialog.Builder(this).setTitle("Ortak yayıncı kaynak dizini")
+            .setMessage(saved.ifEmpty { "Henüz kaynak dizini yüklenmedi. Dilekci_Ortak_Yayin_Kaynaklari.json dosyasını seçin. Bu rehber yayıncı bilgilerini gösterir; M3U listesi değildir ve tarama başlatmaz." })
+            .setNeutralButton("JSON dosyası seç") { _,_ ->
+                if(!readingPublisherDirectory) pickFile(534) else toast("Kaynak dizini okunuyor")
+            }.setPositiveButton("Kapat",null).show()
+    }
+    private fun publisherDirectoryField(entry:JSONObject,key:String,max:Int):String {
+        val s=(entry.opt(key) as? String ?: error("Eksik alan")).trim()
+        require(s.isNotEmpty() && s.length<=max && s.none { Character.isISOControl(it) })
+        return s
+    }
+    private fun summarizePublisherDirectory(raw:String):String {
+        val root=JSONObject(raw.removePrefix("\uFEFF"))
+        require(root.getInt("version")==1 && root.getInt("verified_direct_m3u_count")==0)
+        val directories=root.getJSONArray("directories")
+        val pages=root.getJSONArray("publisher_live_pages")
+        require(directories.length()+pages.length() in 1..200)
+        val report=StringBuilder()
+        report.append("Kurum dizinleri: ").append(directories.length())
+            .append("\nYayıncı sayfaları: ").append(pages.length())
+            .append("\nM3U'ya eklenen kanal: 0\n")
+        fun appendGroup(items:JSONArray,kind:String,title:String) {
+            report.append("\n").append(title).append("\n")
+            for(i in 0 until items.length()) {
+                val item=items.getJSONObject(i)
+                require(item.getString("type")==kind && item.has("stream_url") && item.isNull("stream_url"))
+                require(item.opt("m3u_importable")==false)
+                val name=publisherDirectoryField(item,"name",100)
+                val region=publisherDirectoryField(item,"region",100)
+                val website=publisherDirectoryField(item,"website",512)
+                val url=java.net.URI(website)
+                require(url.scheme.equals("https",ignoreCase=true) && !url.host.isNullOrEmpty() && url.userInfo==null)
+                report.append("• ").append(name).append(" — ").append(region)
+                    .append("\n").append(website).append("\n")
+            }
+        }
+        appendGroup(directories,"publisher_directory","KURUM DİZİNLERİ")
+        appendGroup(pages,"publisher_live_page","YAYINCI SAYFALARI")
+        report.append("\nYalnızca başvuru bilgileri. Sayfalar açılmaz; kanal listesine, AI aramasına ve Scanner'a aktarılmaz.")
+        return report.toString()
+    }
+    private fun publisherDirectoryResult(resultCode:Int,data:Intent?) {
+        val uri=data?.data
+        if(resultCode!=RESULT_OK || uri==null || readingPublisherDirectory) return
+        readingPublisherDirectory=true
+        Thread {
+            val saved=runCatching {
+                val raw=contentResolver.openInputStream(uri)?.use { input ->
+                    val out=java.io.ByteArrayOutputStream()
+                    val buffer=ByteArray(8192)
+                    while(true) {
+                        val n=input.read(buffer)
+                        if(n<0) break
+                        require(out.size()+n<=128*1024)
+                        out.write(buffer,0,n)
+                    }
+                    String(out.toByteArray(),Charsets.UTF_8)
+                } ?: error("Dosya okunamadı")
+                val summary=summarizePublisherDirectory(raw)
+                require(publisherDirectoryPrefs().edit().putString("report",summary).commit())
+            }.isSuccess
+            runOnUiThread {
+                readingPublisherDirectory=false
+                if(!isFinishing && !isDestroyed) {
+                    toast(if(saved) "Kaynak dizini kaydedildi" else "Geçersiz veya okunamayan kaynak dizini. Kanal kayıtları değişmedi.")
+                    showPublisherDirectory()
+                }
+            }
+        }.start()
+    }
     private fun openManagementFolder() {
         if(busy || trialBusy) { toast("Liste işlemi devam ediyor"); return }
         val target=category
@@ -2653,6 +2729,7 @@ class MainActivity : Activity() {
             trial -> { extras.add("Kanal gönder" to { chooseWorldSend() }); extras.add("Tüm deneme listesini kaydet" to { chooseWorldDestination(null) }); extras.add("Ayarlar" to { select(settings) }) }
         }
         if(target==iptvTrial) extras.add("Scanner'a M3U dosyası gönder" to { pickFile(533) })
+        if(target==iptvTrial) extras.add("Ortak yayıncı kaynak dizini (JSON)" to { showPublisherDirectory() })
         if(target==trial || target==iptvTrial) {
             extras.add(0,"Otomatik Kategori Bulma" to { chooseTrialCategoryScan(target) })
         }
@@ -5524,7 +5601,7 @@ class MainActivity : Activity() {
     }
     private fun pickFile(request:Int=501) { try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="*/*" },request) } catch(e:Exception) { toast("Dosya seçici bulunamadı") } }
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?) {
-        super.onActivityResult(requestCode,resultCode,data); if(requestCode==533) { manualScannerFileResult(resultCode,data); return }; if(requestCode==532) { automaticFolderResult(resultCode,data); return }; if(requestCode==530 || requestCode==531) { portableDocumentResult(requestCode,resultCode,data); return }; if(requestCode==520) { aiExportResult(resultCode,data); return }; if(requestCode==521) { aiScannerInventoryResult(resultCode,data); return }; if(requestCode==522) { reviewInventoryResult(resultCode,data); return }; if(requestCode==523) { sharedReviewSummaryResult(resultCode,data); return }; if(requestCode==524) { scannerDirectSummaryResult(resultCode,data); return }; if(requestCode !in 501..512) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy || trialBusy) { toast("Liste yükleniyor"); return }; busy=true
+        super.onActivityResult(requestCode,resultCode,data); if(requestCode==534) { publisherDirectoryResult(resultCode,data); return }; if(requestCode==533) { manualScannerFileResult(resultCode,data); return }; if(requestCode==532) { automaticFolderResult(resultCode,data); return }; if(requestCode==530 || requestCode==531) { portableDocumentResult(requestCode,resultCode,data); return }; if(requestCode==520) { aiExportResult(resultCode,data); return }; if(requestCode==521) { aiScannerInventoryResult(resultCode,data); return }; if(requestCode==522) { reviewInventoryResult(resultCode,data); return }; if(requestCode==523) { sharedReviewSummaryResult(resultCode,data); return }; if(requestCode==524) { scannerDirectSummaryResult(resultCode,data); return }; if(requestCode !in 501..512) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy || trialBusy) { toast("Liste yükleniyor"); return }; busy=true
         val manualCountry=if(requestCode==502) pendingWorldCountry else null; pendingWorldCountry=null
         val progress=importStatus("M3U dosyası yükleniyor...")
         Thread { try { val filename=contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use { c -> if(c.moveToFirst()) c.getString(0) else null } ?: "M3U dosyası"
