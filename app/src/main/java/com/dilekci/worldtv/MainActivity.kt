@@ -2337,6 +2337,110 @@ class MainActivity : Activity() {
         }
     }
 
+    // Manual sender: the original SAF document is read only. The FINAL 172
+    // receiver still checks its own exact allowlist and caller/URI grant.
+    // Stage only canonical approved channel metadata, never arbitrary secrets.
+    private data class ManualScannerBatch(val items:List<Channel>,val excluded:Int,val duplicates:Int)
+    private fun manualScannerApproved():Map<String,Channel> = mapOf(
+            "https://dwamdstream102.akamaized.net/hls/live/2015525/dwstream102/index.m3u8" to Channel("DW English","https://dwamdstream102.akamaized.net/hls/live/2015525/dwstream102/index.m3u8","DE",true,"haber"),
+            "https://live.france24.com/hls/live/2037218/F24_EN_HI_HLS/master_2300.m3u8" to Channel("France 24 English","https://live.france24.com/hls/live/2037218/F24_EN_HI_HLS/master_2300.m3u8","FR",true,"haber"),
+            "https://linear901-oo-hls0-prd-gtm.delivery.skycdp.com/17501/sde-fast-skynews/master.m3u8" to Channel("Sky News","https://linear901-oo-hls0-prd-gtm.delivery.skycdp.com/17501/sde-fast-skynews/master.m3u8","GB",true,"haber"),
+            "https://cbsn-us.cbsnstream.cbsnews.com/out/v1/55a8648e8f134e82a470f83d562deeca/master.m3u8" to Channel("CBS News 24/7","https://cbsn-us.cbsnstream.cbsnews.com/out/v1/55a8648e8f134e82a470f83d562deeca/master.m3u8","US",true,"haber"),
+            "https://hls.savoir.media/live/stream.m3u8" to Channel("Savoir Média","https://hls.savoir.media/live/stream.m3u8","CA",true,"belgesel"),
+            "https://abc-news-dmd-streams-1.akamaized.net/out/v1/abc83881886746b0802dc3e7ca2bc792/index.m3u8" to Channel("ABC News Australia","https://abc-news-dmd-streams-1.akamaized.net/out/v1/abc83881886746b0802dc3e7ca2bc792/index.m3u8","AU",true,"haber"),
+            "https://media-tyo.hls.nhkworld.jp/hls/w/live/master.m3u8" to Channel("NHK WORLD-JAPAN","https://media-tyo.hls.nhkworld.jp/hls/w/live/master.m3u8","JP",true,"haber"),
+            "https://amdlive-ch01-ctnd-com.akamaized.net/arirang_1ch/smil:arirang_1ch.smil/playlist.m3u8" to Channel("Arirang TV","https://amdlive-ch01-ctnd-com.akamaized.net/arirang_1ch/smil:arirang_1ch.smil/playlist.m3u8","KR",true,"ulusal"),
+            "https://vivo.canaloncelive.tv/securepkgr3/oncemexico/playlist.m3u8" to Channel("Canal Once","https://vivo.canaloncelive.tv/securepkgr3/oncemexico/playlist.m3u8","MX",true,"eğitim"),
+            "https://tvr-international.lg.mncdn.com/tvrinternational/smil:tvrinternational.smil/playlist.m3u8" to Channel("TVR International","https://tvr-international.lg.mncdn.com/tvrinternational/smil:tvrinternational.smil/playlist.m3u8","RO",true,"ulusal"),
+            "https://oe24.mdn.ors.at/live/eds/oe24tv_hd/hls_nodrm/oe24tv_hd-nodrm.m3u8" to Channel("oe24 TV","https://oe24.mdn.ors.at/live/eds/oe24tv_hd/hls_nodrm/oe24tv_hd-nodrm.m3u8","AT",true,"haber"),
+            "https://ms01.w24.at/W24/smil:liveevent.smil/playlist.m3u8" to Channel("W24","https://ms01.w24.at/W24/smil:liveevent.smil/playlist.m3u8","AT",true,"yerel"),
+            "https://streaming14.huberwebmedia.at/LiveApp/streams/livestream.m3u8" to Channel("Tirol TV","https://streaming14.huberwebmedia.at/LiveApp/streams/livestream.m3u8","AT",true,"yerel")
+    )
+    private fun readManualScannerBatch(uri:android.net.Uri):ManualScannerBatch {
+        val bytes=contentResolver.openInputStream(uri)?.use { input ->
+            val buffer=ByteArray(32768); val out=java.io.ByteArrayOutputStream()
+            var total=0
+            while(true) {
+                val count=input.read(buffer)
+                if(count<0) break
+                if(count==0) continue
+                total+=count
+                if(total>16*1024*1024) throw java.io.IOException("M3U dosyası 16 MB sınırını aşıyor.")
+                out.write(buffer,0,count)
+            }
+            out.toByteArray()
+        } ?: throw java.io.IOException("M3U dosyası açılamadı.")
+        val approved=manualScannerApproved()
+        val found=LinkedHashMap<String,Channel>()
+        var excluded=0; var duplicates=0; var rows=0
+        java.io.BufferedReader(java.io.InputStreamReader(java.io.ByteArrayInputStream(bytes),Charsets.UTF_8)).use { reader ->
+            if(reader.readLine()?.replace("\uFEFF","")?.trim()!="#EXTM3U")
+                throw java.io.IOException("Geçerli M3U liste başlığı yok.")
+            var pending:String?=null
+            val countryAttr=Regex("(?:^|\\s)tvg-country\\s*=\\s*\"([^\"]*)\"",RegexOption.IGNORE_CASE)
+            val blocked=Regex("18\\s*\\+|\\bxxx\\b|\\badult\\b|porn|erotik|erotic|yetiskin|nsfw")
+            while(true) {
+                val line=reader.readLine()?.trim() ?: break
+                if(line.isEmpty()) continue
+                if(line.startsWith("#EXT-X-")) throw java.io.IOException("Tekil HLS manifesti değil, M3U kanal listesi seçin.")
+                if(line.startsWith("#EXTINF:")) {
+                    if(pending!=null) excluded++
+                    pending=line; continue
+                }
+                if(line.startsWith("#")) {
+                    if(pending!=null) { excluded++; pending=null }
+                    continue
+                }
+                if(++rows>50000) throw java.io.IOException("En fazla 50.000 kanal gönderilebilir.")
+                val metadata=pending; pending=null
+                val candidate=approved[line]
+                val country=metadata?.let { countryAttr.find(it)?.groupValues?.get(1)?.trim() }.orEmpty()
+                if(metadata==null || candidate==null || blocked.containsMatchIn(aiNormalize(metadata)) ||
+                    (country.isNotEmpty() && !country.equals(candidate.country,ignoreCase=true))) { excluded++; continue }
+                if(found.containsKey(line)) duplicates++ else found[line]=candidate
+            }
+            if(pending!=null) excluded++
+        }
+        return ManualScannerBatch(found.values.toList(),excluded,duplicates)
+    }
+    private fun manualScannerFileResult(resultCode:Int,data:Intent?) {
+        if(resultCode!=RESULT_OK) return
+        val uri=data?.data ?: return
+        if(busy || trialBusy || aiBusy) { toast("Diğer liste işleminin tamamlanmasını bekleyin."); return }
+        AlertDialog.Builder(this).setTitle("Scanner'a M3U gönder")
+            .setMessage("Seçilen dosya değiştirilmez. Yalnızca erişim ve test izniniz olan, yaşa uygun onaylı yayınlar gönderilir. Scanner mevcut listelerini korur. Tarama Scanner tarafında başlatılır.")
+            .setNegativeButton("İptal",null)
+            .setPositiveButton("Gönder") { _,_ ->
+                if(busy || trialBusy || aiBusy) { toast("Diğer liste işleminin tamamlanmasını bekleyin."); return@setPositiveButton }
+                if(android.os.Build.VERSION.SDK_INT<29) { toast("Bu aktarım Android 10 ve üzerini gerektirir."); return@setPositiveButton }
+                busy=true
+                val progress=importStatus("M3U güvenli aktarım için hazırlanıyor…")
+                Thread {
+                    var staged:android.net.Uri?=null
+                    val message=try {
+                        val batch=readManualScannerBatch(uri)
+                        if(batch.items.isEmpty()) "Onaylı yayın adresi bulunamadı. Scanner'a gönderilmedi.\nKaynak dosya korundu."
+                        else {
+                            val copy=saveAiDownload("Dilekci_Gecici_Aktarim_${java.util.UUID.randomUUID()}.m3u",batch.items)
+                                ?: throw java.io.IOException("Geçici M3U hazırlanamadı.")
+                            staged=copy
+                            transferM3uWithoutOpeningScanner(copy).replace("İndirilen M3U korundu.","Kaynak dosya korundu.")+
+                                "\nDosyada: ${batch.items.size} uygun • ${batch.excluded} kabul edilmeyen • ${batch.duplicates} tekrar.\nKaynak dosya değiştirilmedi."
+                        }
+                    } catch(e:java.io.IOException) { "M3U aktarımı tamamlanamadı. Kaynak dosya korundu." }
+                      catch(e:Exception) { "M3U aktarımı doğrulanamadı. Kaynak dosya korundu." }
+                    finally { staged?.let { u -> runCatching { applicationContext.contentResolver.delete(u,null,null) } } }
+                    runOnUiThread {
+                        busy=false
+                        if(!isDestroyed && !isFinishing) {
+                            progress.dismiss()
+                            AlertDialog.Builder(this).setTitle("Scanner aktarım sonucu").setMessage(message).setPositiveButton("Tamam",null).show()
+                        }
+                    }
+                }.start()
+            }.show()
+    }
+
     private fun aiScanSources(command:AiCommand,jobs:List<AiScanJob>,warnings:Int,countries:List<String>,nextCursor:Int?) {
         if(aiBusy) return
         aiBusy=true
@@ -2536,6 +2640,7 @@ class MainActivity : Activity() {
             cinema,series,docs -> extras.add("${vodName()} adresini değiştir" to { chooseMovieEdit() })
             trial -> { extras.add("Kanal gönder" to { chooseWorldSend() }); extras.add("Tüm deneme listesini kaydet" to { chooseWorldDestination(null) }); extras.add("Ayarlar" to { select(settings) }) }
         }
+        if(target==iptvTrial) extras.add("Scanner'a M3U dosyası gönder" to { pickFile(533) })
         if(target==trial || target==iptvTrial) {
             extras.add(0,"Otomatik Kategori Bulma" to { chooseTrialCategoryScan(target) })
         }
@@ -5407,7 +5512,7 @@ class MainActivity : Activity() {
     }
     private fun pickFile(request:Int=501) { try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="*/*" },request) } catch(e:Exception) { toast("Dosya seçici bulunamadı") } }
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?) {
-        super.onActivityResult(requestCode,resultCode,data); if(requestCode==532) { automaticFolderResult(resultCode,data); return }; if(requestCode==530 || requestCode==531) { portableDocumentResult(requestCode,resultCode,data); return }; if(requestCode==520) { aiExportResult(resultCode,data); return }; if(requestCode==521) { aiScannerInventoryResult(resultCode,data); return }; if(requestCode==522) { reviewInventoryResult(resultCode,data); return }; if(requestCode==523) { sharedReviewSummaryResult(resultCode,data); return }; if(requestCode==524) { scannerDirectSummaryResult(resultCode,data); return }; if(requestCode !in 501..512) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy || trialBusy) { toast("Liste yükleniyor"); return }; busy=true
+        super.onActivityResult(requestCode,resultCode,data); if(requestCode==533) { manualScannerFileResult(resultCode,data); return }; if(requestCode==532) { automaticFolderResult(resultCode,data); return }; if(requestCode==530 || requestCode==531) { portableDocumentResult(requestCode,resultCode,data); return }; if(requestCode==520) { aiExportResult(resultCode,data); return }; if(requestCode==521) { aiScannerInventoryResult(resultCode,data); return }; if(requestCode==522) { reviewInventoryResult(resultCode,data); return }; if(requestCode==523) { sharedReviewSummaryResult(resultCode,data); return }; if(requestCode==524) { scannerDirectSummaryResult(resultCode,data); return }; if(requestCode !in 501..512) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy || trialBusy) { toast("Liste yükleniyor"); return }; busy=true
         val manualCountry=if(requestCode==502) pendingWorldCountry else null; pendingWorldCountry=null
         val progress=importStatus("M3U dosyası yükleniyor...")
         Thread { try { val filename=contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use { c -> if(c.moveToFirst()) c.getString(0) else null } ?: "M3U dosyası"
