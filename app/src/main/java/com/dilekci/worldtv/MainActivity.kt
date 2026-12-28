@@ -484,7 +484,10 @@ class MainActivity : Activity() {
     private data class AiScanJob(val command:AiCommand,val source:AiSource,val builtIn:Boolean)
     private fun aiScopeName(country:String)=if(country=="ALL") "Dünya geneli" else countryName(country)
     private fun aiScopeLabel(country:String)=if(country=="ALL") "🌍 Dünya geneli" else "${flag(country)} ${countryName(country)} ($country)"
-    private data class AiResult(val command:AiCommand,val items:List<Channel>,val file:java.io.File?,val scanned:Int,val failed:Int,val freshSources:Int=0,val discoveryWarnings:Int=0,val downloadsSaved:Int=0,val downloadsFailed:Int=0,val newChannels:Int=0,val countries:List<String> = emptyList(),val sourceDomains:Int=0,val readCatalogs:List<String> = emptyList(),val failedCatalogs:List<String> = emptyList(),val scannerTransferReport:String="",val reviewedCandidates:Int=0)
+    // Local, aggregate diagnostics only; no additional access or source discovery.
+    private data class AiCatalogHealth(val requests:Int=0,val missingRequests:Int=0,val matchedJobs:Int=0,
+        val emptyJobs:Int=0,val missingJobs:Int=0,val skippedJobs:Int=0)
+    private data class AiResult(val command:AiCommand,val items:List<Channel>,val file:java.io.File?,val scanned:Int,val failed:Int,val freshSources:Int=0,val discoveryWarnings:Int=0,val downloadsSaved:Int=0,val downloadsFailed:Int=0,val newChannels:Int=0,val countries:List<String> = emptyList(),val sourceDomains:Int=0,val readCatalogs:List<String> = emptyList(),val failedCatalogs:List<String> = emptyList(),val scannerTransferReport:String="",val reviewedCandidates:Int=0,val catalogHealth:AiCatalogHealth=AiCatalogHealth())
     private val aiGroups=listOf("yerel","ulusal","belgesel","film","dizi","çocuk","spor","haber")
     private val aiPrefs get()=getSharedPreferences("iptv_ai_search_v1",MODE_PRIVATE)
     private val pocketSecretAlias="dilekci.pocketpal.aes.v1"
@@ -2483,15 +2486,20 @@ class MainActivity : Activity() {
                 val attempted=linkedSetOf<String>(); val readDomains=linkedSetOf<String>()
                 val readCatalogs=linkedSetOf<String>()
                 val failedCatalogs=linkedSetOf<String>()
+                var catalogRequests=0; var missingRequests=0
+                var matchedJobs=0; var emptyJobs=0; var missingJobs=0
                 // Group identical URLs so each shared index is fetched once.
                 // Only the current response is kept in memory.
                 for((url,batch) in ordered.groupBy { it.source.url }) {
                     if(found.size>=5000) break
                     runOnUiThread { if(!isDestroyed && !isFinishing && progress.isShowing) progress.setMessage("Kaynak okunuyor • ${scanned+failed+1}/${ordered.size}") }
+                    catalogRequests++
                     val payload=runCatching {
                         val request=okhttp3.Request.Builder().url(url).get().build()
                         sourceClient.newCall(request).execute().use { aiReadBody(it,8*1024*1024) }
                     }
+                    val fetchFailure=payload.exceptionOrNull()
+                    if(fetchFailure is HttpFailure && fetchFailure.status==404) missingRequests++
                     for(job in batch) {
                         val src=job.source
                         if(found.size>=5000) break
@@ -2517,10 +2525,12 @@ class MainActivity : Activity() {
                             val hash=aiSourceHash(src.url)
                             if(!history.containsKey(hash)) fresh++
                             scanned++
+                            if(matched.isEmpty()) emptyJobs++ else matchedJobs++
                             readDomains.add(URL(src.url).host.lowercase(Locale.ROOT))
                             aiBuiltInCatalogName(src.url)?.let { readCatalogs.add(it) }
                         } catch(e:Exception) {
                             failed++
+                            if(e is HttpFailure && e.status==404) missingJobs++
                             val label=aiBuiltInCatalogName(src.url) ?: runCatching { URL(src.url).host }.getOrDefault("Ek kaynak")
                             val reason=when(e) {
                                 is HttpFailure -> "HTTP "+e.status
@@ -2532,7 +2542,7 @@ class MainActivity : Activity() {
                                 is IllegalStateException -> "Liste biçimi"
                                 else -> "Okuma hatası"
                             }
-                            failedCatalogs.add(label+" • "+reason)
+                            failedCatalogs.add(label+" • "+job.command.country+" • "+reason)
                         }
                         finally { history[aiSourceHash(src.url)]=System.currentTimeMillis() }
                     }
@@ -2575,7 +2585,9 @@ class MainActivity : Activity() {
                     downloadsSaved>0 -> "Scanner'a gönderilmedi: tek aktarım listesi hazırlanamadı. Dosyalar İndirilenler'de korundu."
                     else -> "Scanner'a gönderilecek yeni M3U dosyası yok."
                 }
-                AiResult(command,items,file,scanned,failed,fresh,warnings,downloadsSaved,downloadsFailed,newCount,attempted.toList(),readDomains.size,readCatalogs.toList(),failedCatalogs.toList(),transferReport,reviewed.size)
+                val health=AiCatalogHealth(catalogRequests,missingRequests,matchedJobs,emptyJobs,missingJobs,
+                    (ordered.size-scanned-failed).coerceAtLeast(0))
+                AiResult(command,items,file,scanned,failed,fresh,warnings,downloadsSaved,downloadsFailed,newCount,attempted.toList(),readDomains.size,readCatalogs.toList(),failedCatalogs.toList(),transferReport,reviewed.size,health)
             }
             runOnUiThread {
                 aiBusy=false
@@ -2597,17 +2609,28 @@ class MainActivity : Activity() {
         val counts=result.items.groupingBy { it.group }.eachCount()
         val details=aiGroups.joinToString("\n") { "$it: ${counts[it] ?: 0}" }
         val downloadStatus=when {
-            result.items.isEmpty() -> "Eşleşen kanal bulunmadığı için dosya oluşturulmadı.\nYerleşik kaynak yalnızca izinli kanal adlarını, doğru ülkeyi, kategoriyi ve HTTPS yayınları kabul eder. Katalogda bu koşullara uyan kayıt bulunmamış olabilir."
+            result.items.isEmpty() -> "Eşleşen kanal bulunmadığı için dosya oluşturulmadı.\nYerleşik kaynak yalnızca izinli kanal adlarını, doğru ülkeyi, kategoriyi ve HTTPS yayınları kabul eder."+
+                (if(result.failed>0 || result.catalogHealth.skippedJobs>0 || result.discoveryWarnings>0)
+                    " Bazı kaynaklar incelenemedi; bu sonuç tüm yayınların yokluğunu göstermez."
+                 else " Okunan kataloglarda bu koşullara uyan kayıt bulunmamış olabilir.")
             result.downloadsSaved>0 -> "${result.downloadsSaved} M3U dosyası otomatik kaydedildi: İndirilenler/Dilekci_AI" +
                 if(result.downloadsFailed>0) " • ${result.downloadsFailed} kayıt başarısız; birleşik dosyayı dışa aktarabilirsiniz." else ""
             result.newChannels==0 -> "Yeni kanal yok; bu adresler önceki aramalarda otomatik kaydedilmiş. İsterseniz mevcut sonucu dışa aktarabilirsiniz."
             else -> "Otomatik indirme kullanılamadı; M3U dosyasını dışa aktar seçeneğiyle kaydedebilirsiniz."
         }
         val scope=if(result.command.country=="ALL") "Bu grup: "+result.countries.joinToString(", ") { countryName(it) }+"\nDünya geneli taramayı tekrar başlatarak sonraki gruba geçin.\n" else ""
-        val failuresText=if(result.failedCatalogs.isEmpty()) "" else "Başarısız kataloglar: "+result.failedCatalogs.take(8).joinToString(", ")+"\n"
+        val h=result.catalogHealth
+        val healthText="Katalog teşhisi (ülke-kaynak):\n"+
+            "Eşleşme bulunan: "+h.matchedJobs+" • Eşleşmesiz okunan: "+h.emptyJobs+"\n"+
+            "HTTP 404: "+h.missingJobs+" • Diğer hata: "+(result.failed-h.missingJobs).coerceAtLeast(0)+
+            " • İşlenmeyen: "+h.skippedJobs+"\n"+
+            "Farklı katalog adresi isteği: "+h.requests+" • HTTP 404 yanıtı: "+h.missingRequests+"\n"+
+            (if(h.missingRequests>0) "HTTP 404: Sunucu adres bulunamadı yanıtı verdi; ülke için kanal olmadığı anlamına gelmez.\n" else "")
+        val failuresText=if(result.failedCatalogs.isEmpty()) "" else "Başarısız kataloglar: "+result.failedCatalogs.take(8).joinToString(", ")+
+            (if(result.failedCatalogs.size>8) " • "+(result.failedCatalogs.size-8)+" ek hata" else "")+"\n"
         val diversity=if(result.readCatalogs.isEmpty()) "Yerleşik kataloglar okunamadı.\n" else "Okunan kataloglar (${result.readCatalogs.size}): ${result.readCatalogs.joinToString(", ")}\n"
         val b=AlertDialog.Builder(this).setTitle("AI • ${aiScopeName(result.command.country)}")
-            .setMessage("$scope${result.items.size} benzersiz aday kanal\nKayıtlı doğrudan aday: ${result.reviewedCandidates} (çalışma testi bekliyor; dünya aramasında tüm uygun kayıtlar)\n${result.newChannels} yeni • ${result.items.size-result.newChannels} önceki indirmelerde kayıtlı\n${result.scanned} ülke-kaynak taraması başarılı • ${result.failed} başarısız\n${result.sourceDomains} farklı kaynak alanı\n$diversity$failuresText${result.freshSources} ilk kez taranan kaynak • ${result.discoveryWarnings} keşif hatası\n$downloadStatus\n\n${result.scannerTransferReport}\n\n$details\nYayınların çalışması ve izin durumu ayrıca kontrol edilmelidir.")
+            .setMessage("$scope${result.items.size} benzersiz aday kanal\nKayıtlı doğrudan aday: ${result.reviewedCandidates} (çalışma testi bekliyor; dünya aramasında tüm uygun kayıtlar)\n${result.newChannels} yeni • ${result.items.size-result.newChannels} önceki indirmelerde kayıtlı\n${result.scanned} ülke-kaynak taraması başarılı • ${result.failed} başarısız\n${result.sourceDomains} farklı kaynak alanı\n$diversity$healthText$failuresText${result.freshSources} ilk kez taranan kaynak • ${result.discoveryWarnings} keşif hatası\n$downloadStatus\n\n${result.scannerTransferReport}\n\n$details\nYayınların çalışması ve izin durumu ayrıca kontrol edilmelidir.")
             .setNegativeButton("Kapat",null)
         if(result.file!=null) b.setPositiveButton("IPTV Deneme'ye ekle") { _,_ -> aiImportResult(result) }
             .setNeutralButton("M3U dosyasını dışa aktar") { _,_ ->
