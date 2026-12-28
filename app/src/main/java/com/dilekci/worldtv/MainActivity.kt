@@ -2127,6 +2127,9 @@ class MainActivity : Activity() {
     private fun aiParseSource(text:String,source:AiSource,command:AiCommand,builtIn:Boolean):List<Channel> {
         val root=URL(source.url)
         val out=ArrayList<Channel>()
+        // Use canonical metadata only for exact addresses already accepted by the
+        // existing Scanner sender. Do not expand the allowlist or the age filter.
+        val canonicalApproved=manualScannerApproved()
         val blockedPattern=Regex("(?i)(18\\+|\\bxxx\\b|\\badult\\b|porn|erotik|yetiskin)")
         val groupAttr=Regex("group-title=\"([^\"]*)\"",RegexOption.IGNORE_CASE)
         val nameAttr=Regex("tvg-name=\"([^\"]*)\"",RegexOption.IGNORE_CASE)
@@ -2156,9 +2159,18 @@ class MainActivity : Activity() {
                 if(builtIn && category==null && originalNameAllowed) {
                     category=aiCategory(cleanName) ?: when { cleanName.contains("NASA",true) -> "belgesel"; cleanName.lowercase(Locale.ROOT) in setOf("canal once","canal 22","tv brasil","tv cultura","w24","tvr international","ert world","rai news 24") -> if(cleanName.contains("news",true)) "haber" else "ulusal"; else -> null }
                 }
-                if(!blocked && name.isNotBlank() && country==command.country && category!=null && category in command.groups &&
+                val u=runCatching { URL(root,line) }.getOrNull()
+                val canonical=if(u!=null && u.protocol=="https" && u.userInfo==null && u.host.isNotBlank())
+                    canonicalApproved[u.toExternalForm()] else null
+                if(canonical!=null && canonical.group in aiGroups) {
+                    // A known approved URL can have inconsistent category labels in catalogs.
+                    // Respect the requested country/category and still reject blocked entries.
+                    if(!blocked && name.isNotBlank() && country==command.country &&
+                        canonical.country==command.country && canonical.group in command.groups) {
+                        out.add(canonical)
+                    }
+                } else if(!blocked && name.isNotBlank() && country==command.country && category!=null && category in command.groups &&
                     (!builtIn || originalNameAllowed || publicCategory!=null)) {
-                    val u=runCatching { URL(root,line) }.getOrNull()
                     // Newly added candidate names must point to a direct manifest,
                     // not a web player, login page, or an invented stream URL.
                     if(u!=null && u.protocol=="https" && u.userInfo==null && u.host.isNotBlank() &&
