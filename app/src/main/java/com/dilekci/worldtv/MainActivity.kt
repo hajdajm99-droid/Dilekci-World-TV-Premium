@@ -484,7 +484,7 @@ class MainActivity : Activity() {
     private data class AiScanJob(val command:AiCommand,val source:AiSource,val builtIn:Boolean)
     private fun aiScopeName(country:String)=if(country=="ALL") "Dünya geneli" else countryName(country)
     private fun aiScopeLabel(country:String)=if(country=="ALL") "🌍 Dünya geneli" else "${flag(country)} ${countryName(country)} ($country)"
-    private data class AiResult(val command:AiCommand,val items:List<Channel>,val file:java.io.File?,val scanned:Int,val failed:Int,val freshSources:Int=0,val discoveryWarnings:Int=0,val downloadsSaved:Int=0,val downloadsFailed:Int=0,val newChannels:Int=0,val countries:List<String> = emptyList(),val sourceDomains:Int=0,val readCatalogs:List<String> = emptyList(),val failedCatalogs:List<String> = emptyList(),val scannerTransferReport:String="")
+    private data class AiResult(val command:AiCommand,val items:List<Channel>,val file:java.io.File?,val scanned:Int,val failed:Int,val freshSources:Int=0,val discoveryWarnings:Int=0,val downloadsSaved:Int=0,val downloadsFailed:Int=0,val newChannels:Int=0,val countries:List<String> = emptyList(),val sourceDomains:Int=0,val readCatalogs:List<String> = emptyList(),val failedCatalogs:List<String> = emptyList(),val scannerTransferReport:String="",val reviewedCandidates:Int=0)
     private val aiGroups=listOf("yerel","ulusal","belgesel","film","dizi","çocuk","spor","haber")
     private val aiPrefs get()=getSharedPreferences("iptv_ai_search_v1",MODE_PRIVATE)
     private val pocketSecretAlias="dilekci.pocketpal.aes.v1"
@@ -2366,8 +2366,16 @@ class MainActivity : Activity() {
             "https://tvr-international.lg.mncdn.com/tvrinternational/smil:tvrinternational.smil/playlist.m3u8" to Channel("TVR International","https://tvr-international.lg.mncdn.com/tvrinternational/smil:tvrinternational.smil/playlist.m3u8","RO",true,"ulusal"),
             "https://oe24.mdn.ors.at/live/eds/oe24tv_hd/hls_nodrm/oe24tv_hd-nodrm.m3u8" to Channel("oe24 TV","https://oe24.mdn.ors.at/live/eds/oe24tv_hd/hls_nodrm/oe24tv_hd-nodrm.m3u8","AT",true,"haber"),
             "https://ms01.w24.at/W24/smil:liveevent.smil/playlist.m3u8" to Channel("W24","https://ms01.w24.at/W24/smil:liveevent.smil/playlist.m3u8","AT",true,"yerel"),
-            "https://streaming14.huberwebmedia.at/LiveApp/streams/livestream.m3u8" to Channel("Tirol TV","https://streaming14.huberwebmedia.at/LiveApp/streams/livestream.m3u8","AT",true,"yerel")
+            "https://streaming14.huberwebmedia.at/LiveApp/streams/livestream.m3u8" to Channel("Tirol TV","https://streaming14.huberwebmedia.at/LiveApp/streams/livestream.m3u8","AT",true,"yerel"),
+            // Publisher documents direct IPTV playback: https://tv.vectorstudios.uk/about.html
+            "https://stream.vectorstudios.uk/stream/channels/ed2cdf9d-a6e6-4750-bf47-14151e113333.m3u8?mode=hls" to Channel("VectorText","https://stream.vectorstudios.uk/stream/channels/ed2cdf9d-a6e6-4750-bf47-14151e113333.m3u8?mode=hls","GB",true,"haber")
     )
+    // Exact reviewed candidates only: no guessing, no catalog scraping here.
+    // Playback and geographic availability are verified separately by Scanner.
+    private fun reviewedDirectCandidates(command:AiCommand):List<Channel> =
+        manualScannerApproved().values.filter { ch ->
+            (command.country=="ALL" || ch.country==command.country) && ch.group in command.groups
+        }.sortedWith(compareBy<Channel> { it.country }.thenBy { it.name })
     private fun readManualScannerBatch(uri:android.net.Uri):ManualScannerBatch {
         val bytes=contentResolver.openInputStream(uri)?.use { input ->
             val buffer=ByteArray(32768); val out=java.io.ByteArrayOutputStream()
@@ -2461,6 +2469,8 @@ class MainActivity : Activity() {
             runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
             val result=runCatching {
                 val found=LinkedHashMap<String,Channel>(); var scanned=0; var failed=0; var fresh=0
+                val reviewed=reviewedDirectCandidates(command)
+                reviewed.forEach { ch -> found.putIfAbsent(ch.url,ch) }
                 var downloadsSaved=0; var downloadsFailed=0; var sourceIndex=0
                 var singleSourceUri:android.net.Uri?=null
                 var combinedTransferUri:android.net.Uri?=null
@@ -2538,7 +2548,9 @@ class MainActivity : Activity() {
                     // channels in the automatic combined file (never re-download old results).
                     val newItems=items.filter { aiSourceHash(it.url) !in previous }
                     val pending=items.filter { aiSourceHash(it.url) !in downloaded }
-                    val automatic=if(sourceIndex>1) newItems else pending
+                    // If both a source file and pending reviewed candidates exist,
+                    // deliver their union in the one combined transfer, not just the latter.
+                    val automatic=if(sourceIndex>1 || (sourceIndex==1 && pending.isNotEmpty())) newItems else pending
                     if(automatic.isNotEmpty()) {
                         val savedUri=saveAiDownload("${prefix}_Yeni_BIRLESTIRILMIS.m3u",automatic)
                         if(savedUri!=null) {
@@ -2563,7 +2575,7 @@ class MainActivity : Activity() {
                     downloadsSaved>0 -> "Scanner'a gönderilmedi: tek aktarım listesi hazırlanamadı. Dosyalar İndirilenler'de korundu."
                     else -> "Scanner'a gönderilecek yeni M3U dosyası yok."
                 }
-                AiResult(command,items,file,scanned,failed,fresh,warnings,downloadsSaved,downloadsFailed,newCount,attempted.toList(),readDomains.size,readCatalogs.toList(),failedCatalogs.toList(),transferReport)
+                AiResult(command,items,file,scanned,failed,fresh,warnings,downloadsSaved,downloadsFailed,newCount,attempted.toList(),readDomains.size,readCatalogs.toList(),failedCatalogs.toList(),transferReport,reviewed.size)
             }
             runOnUiThread {
                 aiBusy=false
@@ -2595,7 +2607,7 @@ class MainActivity : Activity() {
         val failuresText=if(result.failedCatalogs.isEmpty()) "" else "Başarısız kataloglar: "+result.failedCatalogs.take(8).joinToString(", ")+"\n"
         val diversity=if(result.readCatalogs.isEmpty()) "Yerleşik kataloglar okunamadı.\n" else "Okunan kataloglar (${result.readCatalogs.size}): ${result.readCatalogs.joinToString(", ")}\n"
         val b=AlertDialog.Builder(this).setTitle("AI • ${aiScopeName(result.command.country)}")
-            .setMessage("$scope${result.items.size} benzersiz aday kanal\n${result.newChannels} yeni • ${result.items.size-result.newChannels} önceki indirmelerde kayıtlı\n${result.scanned} ülke-kaynak taraması başarılı • ${result.failed} başarısız\n${result.sourceDomains} farklı kaynak alanı\n$diversity$failuresText${result.freshSources} ilk kez taranan kaynak • ${result.discoveryWarnings} keşif hatası\n$downloadStatus\n\n${result.scannerTransferReport}\n\n$details\nYayınların çalışması ve izin durumu ayrıca kontrol edilmelidir.")
+            .setMessage("$scope${result.items.size} benzersiz aday kanal\nKayıtlı doğrudan aday: ${result.reviewedCandidates} (çalışma testi bekliyor; dünya aramasında tüm uygun kayıtlar)\n${result.newChannels} yeni • ${result.items.size-result.newChannels} önceki indirmelerde kayıtlı\n${result.scanned} ülke-kaynak taraması başarılı • ${result.failed} başarısız\n${result.sourceDomains} farklı kaynak alanı\n$diversity$failuresText${result.freshSources} ilk kez taranan kaynak • ${result.discoveryWarnings} keşif hatası\n$downloadStatus\n\n${result.scannerTransferReport}\n\n$details\nYayınların çalışması ve izin durumu ayrıca kontrol edilmelidir.")
             .setNegativeButton("Kapat",null)
         if(result.file!=null) b.setPositiveButton("IPTV Deneme'ye ekle") { _,_ -> aiImportResult(result) }
             .setNeutralButton("M3U dosyasını dışa aktar") { _,_ ->
