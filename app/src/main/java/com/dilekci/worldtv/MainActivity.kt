@@ -182,6 +182,32 @@ class MainActivity : Activity() {
         var active=false
         var group:TrackGroup?=null
     }
+    // Local, read-only playback diagnostics (not a quality test or channel record).
+    private val diagnosisHandler=android.os.Handler(android.os.Looper.getMainLooper())
+    private var diagnosis:PlaybackDiagnosis?=null
+    private class PlaybackDiagnosis(val player:ExoPlayer,val item:MediaItem) {
+        val startedAt=android.os.SystemClock.elapsedRealtime()
+        var attemptReadyAt=0L
+        var attemptFrameAt=0L
+        var firstReadyAt=0L
+        var firstFrameAt=0L
+        var bufferSince=0L
+        var bufferTotal=0L
+        var bufferLongest=0L
+        var bufferCount=0
+        var width=0
+        var height=0
+        var resolutionChanges=0
+        var lastPosition=-1L
+        var lastProgressAt=0L
+        var positionSuspected=false
+        var positionSuspicions=0
+        var retries=0
+        var errors=0
+        var lastError=""
+        var lastErrorStage=""
+        var setupFailed=false
+    }
     private val tr = Locale("tr","TR")
     private val codes = Locale.getISOCountries().toSet()
     private val saved = mutableListOf<Channel>()
@@ -4779,7 +4805,7 @@ class MainActivity : Activity() {
         val seconds=ms.coerceAtLeast(0L)/1000L
         return String.format(Locale.ROOT,"%02d:%02d:%02d",seconds/3600,seconds/60%60,seconds%60)
     }
-    private fun showPlaybackOverlay(symbol:String,message:String) {
+    private fun showPlaybackOverlay(symbol:String,message:String,durationMs:Long=3500L) {
         val f=screen ?: return
         val p=player ?: return
         hidePlaybackOverlay()
@@ -4811,7 +4837,7 @@ class MainActivity : Activity() {
             }
         }
         if(movie) tick.run()
-        overlayHandler.postDelayed({ hidePlaybackOverlay() },3500L)
+        overlayHandler.postDelayed({ hidePlaybackOverlay() },durationMs)
     }
     private fun togglePlayback(p:ExoPlayer) {
         if(p.playWhenReady) { p.pause(); showPlaybackOverlay("⏸","Duraklatıldı") }
@@ -4844,6 +4870,131 @@ class MainActivity : Activity() {
         val rate=qualityMeter?.bitrateEstimate ?: 0L
         val network=if(rate>0) String.format(Locale.ROOT,"%.1f Mb/sn",rate/1000000.0) else "Henüz ölçülmedi"
         return "Görüntü: $dims\nTahmini bağlantı: $network\n$qualityMessage"
+    }
+    private fun activeDiagnosis(p:ExoPlayer):PlaybackDiagnosis? =
+        diagnosis?.takeIf { it.player===p && player===p && p.currentMediaItem==it.item }
+    private fun diagnosisNow():Long=android.os.SystemClock.elapsedRealtime()
+    private fun diagnosisDuration(ms:Long):String=String.format(Locale.ROOT,"%.1f sn",ms.coerceAtLeast(0L)/1000.0)
+    private fun finishDiagnosisBuffer(d:PlaybackDiagnosis,now:Long) {
+        if(d.bufferSince==0L) return
+        val elapsed=(now-d.bufferSince).coerceAtLeast(0L)
+        d.bufferTotal+=elapsed
+        d.bufferLongest=maxOf(d.bufferLongest,elapsed)
+        d.bufferSince=0L
+    }
+    private fun clearDiagnosisPosition(d:PlaybackDiagnosis) {
+        d.lastPosition=-1L; d.lastProgressAt=0L; d.positionSuspected=false
+    }
+    private fun updateDiagnosisSize(d:PlaybackDiagnosis,size:VideoSize) {
+        if(d.attemptFrameAt==0L || size.width<=0 || size.height<=0) return
+        if(d.width>0 && d.height>0 && (d.width!=size.width || d.height!=size.height)) d.resolutionChanges++
+        d.width=size.width; d.height=size.height
+    }
+    private fun updateDiagnosisState(d:PlaybackDiagnosis) {
+        val p=d.player
+        val now=diagnosisNow()
+        if(!d.setupFailed && p.playerError==null && p.playbackState==Player.STATE_READY && d.attemptReadyAt==0L) {
+            d.attemptReadyAt=now
+            if(d.firstReadyAt==0L) d.firstReadyAt=now
+        }
+        // Only count post-first-frame buffering while playback is requested in the foreground.
+        val buffering=resumed && !d.setupFailed && p.playerError==null && p.playWhenReady &&
+            d.attemptFrameAt>0L && p.playbackState==Player.STATE_BUFFERING
+        if(buffering) {
+            if(d.bufferSince==0L) { d.bufferSince=now; d.bufferCount++ }
+        } else finishDiagnosisBuffer(d,now)
+        if(!resumed || !p.isPlaying || p.playerError!=null || d.attemptFrameAt==0L) clearDiagnosisPosition(d)
+    }
+    private val diagnosisTick=object:Runnable {
+        override fun run() {
+            val p=player ?: return
+            val d=activeDiagnosis(p) ?: return
+            if(!resumed || d.setupFailed) return
+            updateDiagnosisState(d)
+            // This observes only the playback clock, not decoded image pixels.
+            // VOD seeks and timeline discontinuities are not treated as freezing.
+            if(!playbackVod() && p.isPlaying && p.playerError==null && d.attemptFrameAt>0L) {
+                val now=diagnosisNow()
+                val position=p.currentPosition
+                if(d.lastPosition<0L || position!=d.lastPosition) {
+                    d.lastPosition=position; d.lastProgressAt=now; d.positionSuspected=false
+                } else if(d.lastProgressAt>0L && now-d.lastProgressAt>=6000L && !d.positionSuspected) {
+                    d.positionSuspected=true; d.positionSuspicions++
+                }
+            } else clearDiagnosisPosition(d)
+            if(diagnosis===d && resumed) diagnosisHandler.postDelayed(this,2000L)
+        }
+    }
+    private fun scheduleDiagnosis() {
+        diagnosisHandler.removeCallbacksAndMessages(null)
+        if(resumed) player?.let { p ->
+            activeDiagnosis(p)?.let { d ->
+                updateDiagnosisState(d)
+                if(!d.setupFailed) diagnosisHandler.postDelayed(diagnosisTick,2000L)
+            }
+        }
+    }
+    private fun pauseDiagnosis() {
+        diagnosisHandler.removeCallbacksAndMessages(null)
+        diagnosis?.let { finishDiagnosisBuffer(it,diagnosisNow()); clearDiagnosisPosition(it) }
+    }
+    private fun clearDiagnosis() { pauseDiagnosis(); diagnosis=null }
+    private fun diagnosisPhase(d:PlaybackDiagnosis):String = when {
+        d.attemptFrameAt>0L && d.player.playbackState==Player.STATE_BUFFERING -> "Oynatma / tamponlama"
+        d.attemptFrameAt>0L -> "Oynatma"
+        d.attemptReadyAt>0L -> "İlk görüntü bekleniyor"
+        else -> "Bağlantı ve hazırlık"
+    }
+    private fun diagnosisError(d:PlaybackDiagnosis,code:String) {
+        d.errors++
+        d.lastError=code
+        d.lastErrorStage=diagnosisPhase(d)
+        finishDiagnosisBuffer(d,diagnosisNow())
+        clearDiagnosisPosition(d)
+    }
+    private fun diagnosisRetry(p:ExoPlayer) {
+        activeDiagnosis(p)?.let { d ->
+            finishDiagnosisBuffer(d,diagnosisNow())
+            clearDiagnosisPosition(d)
+            d.retries++
+            d.attemptReadyAt=0L; d.attemptFrameAt=0L
+        }
+    }
+    private fun playbackDiagnosisInfo(p:ExoPlayer):String {
+        val d=diagnosis?.takeIf { it.player===p && player===p } ?: return "Henüz oynatma ölçümü yok"
+        if(activeDiagnosis(p)===d) updateDiagnosisState(d)
+        val now=diagnosisNow()
+        val state=when {
+            d.setupFailed -> "Başlatılamadı"
+            p.playerError!=null -> "Oynatıcı hatası"
+            p.playbackState==Player.STATE_ENDED -> "Yayın sona erdi"
+            !p.playWhenReady -> "Oynatma bekliyor / duraklatıldı"
+            p.playbackState==Player.STATE_BUFFERING && d.attemptFrameAt>0L -> "Tamponlanıyor"
+            p.playbackState==Player.STATE_BUFFERING -> "Bağlantı / ilk görüntü bekleniyor"
+            p.isPlaying && d.attemptFrameAt>0L -> "Oynatılıyor"
+            p.playbackState==Player.STATE_READY -> "Hazır / ilk görüntü veya oynatma bekleniyor"
+            else -> "Hazırlanıyor / boşta"
+        }
+        val ready=if(d.firstReadyAt>0L) diagnosisDuration(d.firstReadyAt-d.startedAt) else "Ölçülmedi"
+        val frame=if(d.firstFrameAt>0L) diagnosisDuration(d.firstFrameAt-d.startedAt) else "Ölçülmedi"
+        val currentBuffer=if(d.bufferSince>0L) (now-d.bufferSince).coerceAtLeast(0L) else 0L
+        val total=diagnosisDuration(d.bufferTotal+currentBuffer)
+        val longest=diagnosisDuration(maxOf(d.bufferLongest,currentBuffer))
+        val dims=if(d.width>0 && d.height>0) "${d.width} × ${d.height}" else "Ölçülmedi"
+        val suspect=if(playbackVod()) "VOD için ölçülmüyor" else "${d.positionSuspicions}" + (if(d.positionSuspected) " • en az 6 sn ilerlemedi" else "")
+        val error=if(d.errors==0) "Yok" else "${d.lastError} • ${d.lastErrorStage}"
+        return buildString {
+            append("Durum: $state\n")
+            append("İlk hazır: $ready | İlk görüntü: $frame\n")
+            append("Görüntü: $dims | Değişim: ${d.resolutionChanges}\n")
+            append("Tamponlama: ${d.bufferCount} | Toplam: $total | En uzun: $longest\n")
+            append("Konum durması şüphesi: $suspect\n")
+            append("Hata: ${d.errors} | Yeniden deneme: ${d.retries}\n")
+            append("Son hata: $error")
+        }
+    }
+    private fun showPlaybackDiagnosis(p:ExoPlayer) {
+        showPlaybackOverlay("Oynatma teşhisi",playbackDiagnosisInfo(p),10000L)
     }
     private fun startSmartQuality(p:ExoPlayer,c:Channel) {
         val meter=qualityMeter ?: return
@@ -4952,6 +5103,7 @@ class MainActivity : Activity() {
         control("Oynat / Duraklat") { togglePlayback(p) }
         if(!vod) control("Liste") { if(panel==null) side() else hideSide() }
         control("Kalite") { showPlaybackOverlay("ℹ",playbackQualityInfo(p)) }
+        control("Teşhis") { showPlaybackDiagnosis(p) }
         control("Kaydet") { saveTrial() }
         val scroll=HorizontalScrollView(this).apply {
             isFillViewport=false
@@ -4986,6 +5138,21 @@ class MainActivity : Activity() {
         p.addListener(object:Player.Listener {
             override fun onRenderedFirstFrame() {
                 qualitySession?.takeIf { it.player===p && p.currentMediaItem==it.item }?.firstFrame=true
+                activeDiagnosis(p)?.let { d ->
+                    val now=diagnosisNow()
+                    if(d.attemptFrameAt==0L) d.attemptFrameAt=now
+                    if(d.firstFrameAt==0L) d.firstFrameAt=now
+                    updateDiagnosisSize(d,p.videoSize)
+                }
+            }
+            override fun onVideoSizeChanged(videoSize:VideoSize) {
+                activeDiagnosis(p)?.let { updateDiagnosisSize(it,videoSize) }
+            }
+            override fun onEvents(eventPlayer:Player,events:Player.Events) {
+                activeDiagnosis(p)?.let { d ->
+                    if(events.contains(Player.EVENT_POSITION_DISCONTINUITY)) clearDiagnosisPosition(d)
+                    updateDiagnosisState(d)
+                }
             }
             override fun onIsPlayingChanged(isPlaying:Boolean) {
                 if(!isPlaying) qualitySession?.takeIf { it.player===p }?.stableSince=0L
@@ -4997,6 +5164,7 @@ class MainActivity : Activity() {
                 }
             }
             override fun onPlayerError(error:PlaybackException) {
+                activeDiagnosis(p)?.let { diagnosisError(it,"${error.errorCode} (${error.errorCodeName})") }
                 qualitySession?.takeIf { it.player===p }?.let {
                     it.stableSince=0L
                     smartQualityFallback(it,"oynatıcı hatası")
@@ -5010,6 +5178,7 @@ class MainActivity : Activity() {
                     val behind=error.errorCode==PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW
                     retryHandler.postDelayed({
                         if(player===p && p.currentMediaItem==failedItem && p.playWhenReady && p.playerError!=null) {
+                            diagnosisRetry(p)
                             if(behind) p.seekToDefaultPosition()
                             p.prepare()
                         }
@@ -5023,15 +5192,25 @@ class MainActivity : Activity() {
         val c=playing.getOrNull(i) ?: return
         val p=player ?: return
         if(i==current && p.currentMediaItem?.localConfiguration?.uri?.toString()==c.url && p.playerError==null && p.playbackState!=Player.STATE_IDLE && p.playbackState!=Player.STATE_ENDED) { p.play(); return }
+        clearDiagnosis()
         clearSmartQuality()
         saveMoviePosition(); current=i; if(playbackVod() && panel!=null) hideSide(); confirmed=false; retryCount=0; retryHandler.removeCallbacksAndMessages(null)
         val m=MediaItem.Builder().setUri(c.url); if(c.hls) m.setMimeType(MimeTypes.APPLICATION_M3U8)
         try {
-            p.setMediaItem(m.build())
+            val media=m.build()
+            diagnosis=PlaybackDiagnosis(p,media)
+            p.setMediaItem(media)
             if(playbackVod()) { val pos=moviePrefs.getLong(c.url,0L); if(pos>0) p.seekTo(pos) }
             startSmartQuality(p,c)
             p.prepare(); p.playWhenReady=true
-        } catch(e:Exception) { clearSmartQuality(); toast("Yayın açılamadı") }
+            scheduleDiagnosis()
+        } catch(e:Exception) {
+            diagnosis?.takeIf { it.player===p }?.let {
+                it.setupFailed=true
+                diagnosisError(it,"Başlatma hatası (yerel)")
+            }
+            clearSmartQuality(); toast("Yayın açılamadı")
+        }
     }
     private fun side() {
         val f=screen ?: return; if(panel!=null) return; hidePlaybackOverlay()
@@ -5045,7 +5224,7 @@ class MainActivity : Activity() {
         val lv=channelList(playing) { i->play(i) }; p.addView(lv,LinearLayout.LayoutParams(-1,0,1f)); lv.requestFocus(); lv.setSelection(current)
     }
     private fun hideSide() { panel?.let { (it.parent as? FrameLayout)?.removeView(it) }; panel=null; screen?.requestFocus() }
-    private fun closeVideo() { clearSmartQuality(); qualityMeter=null; hidePlaybackOverlay(); if(player!=null) saveMoviePosition(); retryHandler.removeCallbacksAndMessages(null); hideSide(); player?.release(); player=null; screen?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }; screen=null; playing=emptyList(); confirmed=false }
+    private fun closeVideo() { clearDiagnosis(); clearSmartQuality(); qualityMeter=null; hidePlaybackOverlay(); if(player!=null) saveMoviePosition(); retryHandler.removeCallbacksAndMessages(null); hideSide(); player?.release(); player=null; screen?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }; screen=null; playing=emptyList(); confirmed=false }
     private fun saveTrial() {
         if(busy) { toast("Liste işlemi devam ediyor"); return }
         if(category==favorites) { toast("Kanal zaten Favoriler bölümünde"); return }
@@ -5920,10 +6099,10 @@ class MainActivity : Activity() {
     }
     private fun scheduleSaver() { idleHandler.removeCallbacks(idleTask); if(resumed) idleHandler.postDelayed(idleTask,300000L) }
     private fun dismissSaver() { saver?.let { it.background=null; (it.parent as? ViewGroup)?.removeView(it) }; saver=null }
-    override fun onResume() { super.onResume(); resumed=true; scheduleSaver(); automaticSchedule() }
+    override fun onResume() { super.onResume(); resumed=true; scheduleDiagnosis(); scheduleSaver(); automaticSchedule() }
     override fun onWindowFocusChanged(hasFocus:Boolean) { super.onWindowFocusChanged(hasFocus); if(hasFocus) scheduleSaver() else { idleHandler.removeCallbacks(idleTask); dismissSaver() } }
     override fun onUserInteraction() { super.onUserInteraction(); scheduleSaver() }
-    override fun onPause() { resumed=false; automaticHandler.removeCallbacks(automaticTick); officialLiveDialog?.dismiss(); dismissStartup(); idleHandler.removeCallbacks(idleTask); dismissSaver(); wakeKey=-1; saveMoviePosition(); super.onPause() }
+    override fun onPause() { resumed=false; pauseDiagnosis(); automaticHandler.removeCallbacks(automaticTick); officialLiveDialog?.dismiss(); dismissStartup(); idleHandler.removeCallbacks(idleTask); dismissSaver(); wakeKey=-1; saveMoviePosition(); super.onPause() }
     override fun onTrimMemory(level:Int) { super.onTrimMemory(level); if(level>=10) { posterPool.queue.clear(); posterCache.evictAll() } }
     private inner class GlobeArt(private val animated:Boolean):android.graphics.drawable.Drawable() {
         private val paint=android.graphics.Paint(3)
@@ -5966,6 +6145,10 @@ class MainActivity : Activity() {
                 if(homeMenuOpen && (event.keyCode==KeyEvent.KEYCODE_DPAD_RIGHT || event.keyCode==KeyEvent.KEYCODE_BACK)) { toggleHomeMenu(false); return true }
                 if(!homeMenuOpen && event.keyCode==KeyEvent.KEYCODE_DPAD_LEFT && (homeGrid==null || (homeGrid?.selectedItemPosition ?: 0).coerceAtLeast(0)%6==0)) { toggleHomeMenu(true); return true }
             } else if(event.keyCode==KeyEvent.KEYCODE_BACK) { showHome(); return true }
+        }
+        if(screen!=null && !touchDevice && !playbackVod() && panel==null && event.keyCode==KeyEvent.KEYCODE_DPAD_DOWN) {
+            if(event.action==KeyEvent.ACTION_UP && !event.isCanceled) player?.let { showPlaybackDiagnosis(it) }
+            return true
         }
         if(screen!=null && (event.keyCode==KeyEvent.KEYCODE_INFO ||
                 (!touchDevice && !playbackVod() && panel==null && event.keyCode==KeyEvent.KEYCODE_DPAD_UP))) {
