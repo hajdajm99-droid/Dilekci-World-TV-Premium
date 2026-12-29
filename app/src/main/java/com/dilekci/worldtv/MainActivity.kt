@@ -1972,39 +1972,190 @@ class MainActivity : Activity() {
             rest=rest.replace(Regex("(?<![a-z0-9])"+scope.lowercase(Locale.ROOT)+"(?![a-z0-9])")," ")
         }
         val words=rest.split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }
-        val neutral=setOf("simdi","bana","lutfen","bul","ara","goster","listele","getir","ve","ile","tv","televizyon","kanal","kanallar","kanallari","kanallarini","yayin","yayinlari","yayinlarini","kategori","kategoriler","kategorileri","tum","butun","hepsi","all")
+        val neutral=setOf("simdi","bana","lutfen","bul","ara","goster","listele","getir","ve","ile","tv","televizyon","kanal","kanallar","kanallari","kanallarini","yayin","yayinlari","yayinlarini","kategori","kategoriler","kategorileri","tum","butun","hepsi","all","nin","nun","in","un","daki","deki","ulkelere","gore")
         if(words.any { it !in neutral && aiExplicitGroups(it)==null }) return null
         val groups=aiExplicitGroups(command) ?: aiGroups.toSet()
         return AiCommand(scope,groups)
     }
-    private fun aiInterpret(endpoint:String,key:String,command:String):AiCommand {
-        if(Regex("(^|[^a-z0-9])(18\\+|xxx|adult|porn|erotik|yetiskin)([^a-z0-9]|$)").containsMatchIn(aiNormalize(command))) throw PocketUnsupportedCommand()
-        val explicitCountries=aiExplicitCountries(command)
-        if(explicitCountries.size>1) throw PocketAmbiguousCountry()
+    // FINAL 145: new multi-scope commands are a read-only review of existing
+    // exact, previously reviewed candidates. No network, download, export,
+    // playback, database write or new source permission is granted here.
+    private data class AiLocalReview(
+        val countries:Set<String>?, val scopeLabel:String,
+        val groups:Set<String>, val minHeight:Int?
+    )
+    private val aiReviewGroups=setOf("haber","belgesel","eğitim","yerel","ulusal")
+    // Only country codes represented in the existing reviewed candidate table.
+    // This is not a global country directory or a claim of coverage.
+    private val aiReviewRegions=linkedMapOf(
+        "kuzey amerika" to ("Kuzey Amerika" to setOf("US","CA","MX")),
+        "guney amerika" to ("Güney Amerika" to emptySet<String>()),
+        "avrupa" to ("Avrupa" to setOf("DE","FR","GB","AT","RO")),
+        "asya" to ("Asya" to setOf("JP","KR")),
+        "afrika" to ("Afrika" to emptySet<String>()),
+        "okyanusya" to ("Okyanusya" to setOf("AU")),
+        "antarktika" to ("Antarktika" to emptySet<String>())
+    )
+    private fun aiRegionPattern(alias:String)=Regex("(?<![a-z0-9])"+Regex.escape(alias)+"(?:daki|deki|nin|nun|in|un)?(?![a-z0-9])")
+    private fun aiReviewRegionKeys(command:String):List<String> {
+        val normalized=aiNormalize(command)
+        return aiReviewRegions.keys.filter { aiRegionPattern(it).containsMatchIn(normalized) }
+    }
+    private fun aiReviewQuality(command:String):Set<Int> {
+        var s=aiNormalize(command)
+        val heights=linkedSetOf<Int>()
+        val aliases=linkedMapOf(2160 to "(?:4k|uhd|2160p)",1080 to "(?:full[ -]?hd|fhd|1080p)",720 to "(?:hd|720p)")
+        for((h,alias) in aliases) {
+            val pattern=Regex("(?<![a-z0-9])"+alias+"(?![a-z0-9])")
+            if(pattern.containsMatchIn(s)) { heights.add(h); s=s.replace(pattern," ") }
+        }
+        return heights
+    }
+    private fun aiEducationRequested(command:String)=Regex("(?<![a-z0-9])egitim(?:i|ler|leri)?(?![a-z0-9])").containsMatchIn(aiNormalize(command))
+    private fun aiBlockedCommand(command:String)=Regex("(^|[^a-z0-9])(18\\+|xxx|adult|porn[a-z]*|erotik|yetiskin[a-z]*)([^a-z0-9]|$)").containsMatchIn(aiNormalize(command))
+    private fun aiExclusionCommand(command:String)=Regex("(?<![a-z0-9])(?:haric|disinda|olmasin|istemiyorum|istemedigim|degil|without|except|exclude|not)(?![a-z0-9])").containsMatchIn(aiNormalize(command))
+    private fun aiNeedsLocalReview(command:String):Boolean {
+        val s=aiNormalize(command)
+        val marked=Regex("(?<![a-z0-9])(?:kayitli[a-z]*|izinli[a-z]*|onayli[a-z]*|mevcut|olculen|dogrulanmis|kalite[a-z]*)(?![a-z0-9])").containsMatchIn(s)
+        return marked || aiExplicitCountries(command).size>1 ||
+            aiReviewRegionKeys(command).isNotEmpty() || aiReviewQuality(command).isNotEmpty() || aiEducationRequested(command)
+    }
+    private fun aiParseLocalReview(command:String):AiLocalReview {
+        if(aiBlockedCommand(command) || aiExclusionCommand(command)) throw PocketUnsupportedCommand()
+        var rest=aiNormalize(command)
+        val regions=aiReviewRegionKeys(command)
+        for(region in regions) rest=rest.replace(aiRegionPattern(region)," ")
+        val countries=aiExplicitCountries(if(regions.isEmpty()) command else rest)
         val global=aiGlobalRequested(command)
-        if(global && explicitCountries.isNotEmpty()) throw PocketAmbiguousCountry()
-        val explicitCountry=if(global) "ALL" else explicitCountries.firstOrNull()
-        val explicitGroups=aiExplicitGroups(command)
-        val messages=JSONArray()
-            .put(JSONObject().put("role","system").put("content","JSON only: {\"country\":\"DE\",\"categories\":[\"haber\"]}. Use requested ISO country, not language. Categories: yerel, ulusal, belgesel, film, dizi, çocuk, spor, haber or all. No URLs."))
-            .put(JSONObject().put("role","user").put("content",command))
+        if((global && (regions.isNotEmpty() || countries.isNotEmpty())) ||
+            (regions.isNotEmpty() && countries.isNotEmpty())) throw PocketAmbiguousCountry()
+        if(!global && regions.isEmpty() && countries.isEmpty())
+            throw IllegalArgumentException("Ülke, kıta veya tüm dünya belirtin.")
+        val selected:Set<String>? = when {
+            global -> null
+            regions.isNotEmpty() -> regions.flatMap { aiReviewRegions.getValue(it).second }.toSet()
+            else -> countries
+        }
+        val scope=when {
+            global -> "Dünya geneli"
+            regions.isNotEmpty() -> regions.joinToString(", ") { aiReviewRegions.getValue(it).first }
+            else -> countries.sorted().joinToString(", ") { countryName(it) }
+        }
+        // Remove scope phrases before reading categories: "tüm dünya" must
+        // not be interpreted as "all categories".
+        val globalPattern=Regex("(?<![a-z0-9])(?:tum dunya|butun dunya|dunya geneli[a-z]*|dunya capinda|dunya ulkeleri[a-z]*|tum ulkeler[a-z]*|butun ulkeler[a-z]*|worldwide|all countries|global)(?![a-z0-9])")
+        rest=rest.replace(globalPattern," ")
+        for((alias,code) in aiCountryAliases.sortedByDescending { it.first.length }) {
+            if(code in countries) rest=rest.replace(Regex("(?<![a-z0-9])"+Regex.escape(alias)+"(?:nin|nun|in|un)?(?![a-z0-9])")," ")
+        }
+        for(code in countries) rest=rest.replace(Regex("(?<![a-z0-9])"+code.lowercase(Locale.ROOT)+"(?![a-z0-9])")," ")
+        val allPattern=Regex("(?<![a-z0-9])(?:tum|butun|all)\\s+(?:kategoriler[a-z]*|categories)(?![a-z0-9])")
+        val allCategories=allPattern.containsMatchIn(rest)
+        rest=rest.replace(allPattern," ")
+        val categoryText=rest.replace(Regex("(?<![a-z0-9])(?:tum|butun|hepsi|all)(?![a-z0-9])")," ")
+        val requested=aiExplicitGroups(categoryText).orEmpty().toMutableSet()
+        if(aiEducationRequested(categoryText)) requested.add("eğitim")
+        if(requested.any { it !in aiReviewGroups })
+            throw IllegalArgumentException("Kayıt incelemesi için haber, belgesel, eğitim, yerel veya ulusal kategorilerini seçin.")
+        val groups=if(allCategories || requested.isEmpty()) aiReviewGroups else requested
+        val quality=aiReviewQuality(command)
+        if(quality.size>1) throw IllegalArgumentException("Bir minimum görüntü kalitesi belirtin.")
+        // Only recognized report words/filters may be ignored. Unknown
+        // language, access, playback or other constraints fail closed.
+        rest=rest.replace(Regex("(?<![a-z0-9])(?:full[ -]?hd|fhd|1080p|hd|720p|4k|uhd|2160p)(?![a-z0-9])")," ")
+        rest=rest.replace(Regex("(?<![a-z0-9])(?:tekrarlanan|mukerrer)\\s+kayitlari\\s+(?:gosterme|ayikla)(?![a-z0-9])")," ")
+        val neutral=setOf("simdi","bana","lutfen","bul","ara","goster","listele","getir","ve","ile","tv","televizyon","kanal","kanallar","kanallari","kanallarini","yayin","yayinlari","yayinlarini","kategori","kategoriler","kategorileri","tum","butun","hepsi","all","kayitli","izinli","onayli","mevcut","kayitlari","kayitlar","kayit","nin","nun","in","un","daki","deki","ulkeye","ulkelere","gore","olarak","en","az","uzeri","olanlari","olan","minimum","cozunurluk","kalite","kalitesinde","olculen","dogrulanmis")
+        val words=rest.split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }
+        if(words.any { it !in neutral && aiExplicitGroups(it)==null && !aiEducationRequested(it) })
+            throw IllegalArgumentException("Komutta desteklenmeyen ek filtre var. Ülke/kıta, kategori ve isteğe bağlı minimum çözünürlük belirtin.")
+        return AiLocalReview(selected,scope,groups,quality.singleOrNull())
+    }
+    private fun aiLocalReviewReport(command:String) {
+        val plan=try { aiParseLocalReview(command) } catch(e:Exception) {
+            val message=when(e) {
+                is PocketAmbiguousCountry -> "Dünya geneli, kıta veya ülke listesinden yalnızca bir kapsam seçin."
+                is PocketUnsupportedCommand -> "Bu komut desteklenen kayıt incelemesi kapsamında değil."
+                else -> e.message ?: "Komut okunamadı."
+            }
+            AlertDialog.Builder(this).setTitle("Komut kontrolü").setMessage(message).setPositiveButton("Tamam",null).show()
+            return
+        }
+        aiBusy=true
+        val progress=importStatus("Kayıtlar yerel olarak inceleniyor…")
+        Thread {
+            val started=android.os.SystemClock.elapsedRealtime()
+            val report=runCatching {
+                val allowed=manualScannerApproved().values.filter { c ->
+                    (plan.countries==null || c.country in plan.countries) && c.group in plan.groups
+                }.associateBy { it.url }
+                val matches=mutableListOf<Channel>()
+                if(allowed.isNotEmpty()) {
+                    val args=allowed.keys.toTypedArray()
+                    val placeholders=args.joinToString(",") { "?" }
+                    db.rawQuery("SELECT DISTINCT url FROM ch WHERE url IN ($placeholders)",args).use { rows ->
+                        while(rows.moveToNext()) allowed[rows.getString(0)]?.let { matches.add(it) }
+                    }
+                }
+                val sorted=matches.sortedWith(compareBy<Channel> { it.country }.thenBy { it.name })
+                buildString {
+                    append("Yöntem: Scanner tarzı hızlı yerel komut • PocketPal kullanılmadı.\n")
+                    append("Kapsam: ").append(plan.scopeLabel).append("\n")
+                    append("Kategori: ").append(plan.groups.sorted().joinToString(", ")).append("\n")
+                    append("Önceden incelenmiş adaylarla eşleşen benzersiz kayıt: ").append(sorted.size).append("\n")
+                    if(plan.minHeight!=null) {
+                        append("İstenen en düşük çözünürlük: ").append(plan.minHeight).append("p\n")
+                        append("Kalitesi doğrulanmış: 0\nKalitesi bilinmeyen: ").append(sorted.size).append("\n")
+                        append("World TV kayıtlarında kalıcı ölçülen çözünürlük alanı bulunmadığı için bu adaylar kalite koşulunu geçmiş sayılmaz.\n")
+                    } else if(sorted.isNotEmpty()) {
+                        append("\n")
+                        sorted.groupBy { it.country }.forEach { (cc,items) ->
+                            append(countryName(cc)).append(": ").append(items.size).append("\n")
+                            items.forEach { append("• ").append(it.name).append("\n") }
+                        }
+                    }
+                    append("\nYalnızca mevcut kayıtlarla eşleşen, daha önce incelenmiş adayların özeti. Yayın izni, içerik uygunluğu veya oynatma doğrulanmadı. Yeni kaynak etkinleştirilmedi. Kanal, favori ve arşiv kayıtları değişmedi.")
+                }
+            }
+            val elapsed=(android.os.SystemClock.elapsedRealtime()-started)/1000.0
+            runOnUiThread {
+                aiBusy=false
+                if(!isDestroyed && !isFinishing) {
+                    progress.dismiss()
+                    AlertDialog.Builder(this).setTitle("Hızlı AI • Kayıt incelemesi")
+                        .setMessage((report.getOrNull() ?: "Kayıtlar okunamadı. Hiçbir değişiklik yapılmadı.")+
+                            "\nSüre: "+String.format(Locale.ROOT,"%.2f",elapsed)+" sn")
+                        .setPositiveButton("Tamam",null).show()
+                }
+            }
+        }.start()
+    }
+    // Scanner's tested country-only model contract, reused with the existing
+    // World TV secure endpoint/secret handling. No model-generated URLs.
+    private fun pocketShortCountry(endpoint:String,key:String,command:String,requireModel:Boolean=false):String {
         val model=pocketPhase("Model listesi") { pocketModel(endpoint,key) }
-        val payload=JSONObject().put("messages",messages).put("temperature",0).put("max_tokens",96).put("stream",false)
+        if(requireModel && model==null) throw PocketModelMissing()
+        val messages=JSONArray()
+            .put(JSONObject().put("role","system").put("content","Identify the country in the user text. Return only its ISO 3166-1 alpha-2 code, or UNKNOWN. Example: Meksika -> MX."))
+            .put(JSONObject().put("role","user").put("content",command))
+        val payload=JSONObject().put("messages",messages).put("temperature",0).put("max_tokens",12).put("stream",false)
         if(model!=null) payload.put("model",model)
-        val media="application/json; charset=utf-8".toMediaType()
-        val builder=pocketRequest(endpoint,key).post(payload.toString().toRequestBody(media))
-        val raw=pocketPhase("Komut yanıtı") { pocketClient.newCall(builder.build()).execute().use { aiReadBody(it,256*1024) } }
-        val content=JSONObject(raw).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
-        val from=content.indexOf('{'); val until=content.lastIndexOf('}')
-        val parsed=if(from>=0 && until>from) runCatching { JSONObject(content.substring(from,until+1)) }.getOrNull() else null
-        if(parsed==null && (explicitCountry==null || explicitGroups==null)) throw PocketReplyInvalid()
-        val country=explicitCountry ?: parsed?.optString("country")?.trim()?.uppercase(Locale.ROOT).orEmpty()
-        if(country !in codes && !(country=="ALL" && global)) throw PocketReplyInvalid()
-        val arr=parsed?.optJSONArray("categories") ?: JSONArray()
-        val modelGroups=if((0 until arr.length()).any { aiNormalize(arr.optString(it)) in setOf("all","tum","hepsi") }) aiGroups.toSet() else (0 until arr.length()).mapNotNull { aiCategory(arr.optString(it)) }.toSet()
-        val groups=explicitGroups ?: modelGroups
-        if(groups.isEmpty()) throw PocketReplyInvalid()
-        return AiCommand(country,groups)
+        val request=pocketRequest(endpoint,key).post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).build()
+        val raw=pocketPhase("Kısa model yanıtı") { pocketClient.newCall(request).execute().use { aiReadBody(it,256*1024) } }
+        val code=JSONObject(raw).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content").trim().uppercase(Locale.ROOT)
+        if(code !in codes) throw PocketReplyInvalid()
+        return code
+    }
+    private fun aiInterpret(endpoint:String,key:String,command:String):AiCommand {
+        if(aiBlockedCommand(command) || aiExclusionCommand(command)) throw PocketUnsupportedCommand()
+        val explicitCountries=aiExplicitCountries(command)
+        if(explicitCountries.size>1 || aiGlobalRequested(command)) throw PocketAmbiguousCountry()
+        // Complex qualifiers are handled by the read-only local review path.
+        // A short country reply must not silently discard an unknown category.
+        val groups=aiExplicitGroups(command) ?: throw PocketReplyInvalid()
+        val code=pocketShortCountry(endpoint,key,command)
+        val explicit=explicitCountries.singleOrNull()
+        if(explicit!=null && explicit!=code) throw PocketReplyInvalid()
+        return AiCommand(code,groups)
     }
     private fun pocketConnectionTest() {
         if(aiBusy) { toast("AI işlemi devam ediyor"); return }
@@ -2016,14 +2167,7 @@ class MainActivity : Activity() {
             val started=android.os.SystemClock.elapsedRealtime()
             val result=runCatching {
                 val key=pocketReadSecret(endpoint)
-                val model=pocketPhase("Model listesi") { pocketModel(endpoint,key) } ?: throw PocketModelMissing()
-                val messages=JSONArray()
-                    .put(JSONObject().put("role","system").put("content","Identify the country in the user text. Return only its ISO 3166-1 alpha-2 code, or UNKNOWN. Example: Meksika -> MX."))
-                    .put(JSONObject().put("role","user").put("content","Meksika"))
-                val payload=JSONObject().put("model",model).put("messages",messages).put("temperature",0).put("max_tokens",12).put("stream",false)
-                val request=pocketRequest(endpoint,key).post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType())).build()
-                val raw=pocketPhase("Kısa model yanıtı") { pocketClient.newCall(request).execute().use { aiReadBody(it,256*1024) } }
-                val code=JSONObject(raw).getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content").trim().uppercase(Locale.ROOT)
+                val code=pocketShortCountry(endpoint,key,"Meksika",requireModel=true)
                 if(code=="MX") "AI bağlantısı başarılı. Model testi: MX." else "Model yanıt verdi ancak beklenen ülke kodu alınamadı."
             }
             val elapsed=(android.os.SystemClock.elapsedRealtime()-started)/1000.0
@@ -2041,11 +2185,20 @@ class MainActivity : Activity() {
     private fun aiCommandMenu() {
         if(aiBusy) { toast("AI araması devam ediyor"); return }
         val endpoint=aiEndpoint(aiPrefs.getString("endpoint","").orEmpty())
-        val e=input("Örn. Dünya genelinde haber ve belgesel")
+        val e=input("Örn. Türkiye, Almanya kayıtlı haber")
         AlertDialog.Builder(this).setTitle("PocketPal • Kanal ara").setView(e)
             .setPositiveButton("Komutu yorumla") { _,_ ->
                 val command=e.text.toString().trim()
                 if(command.isEmpty() || command.length>500) { toast("Kısa bir ülke ve kategori komutu yazın"); return@setPositiveButton }
+                if(aiBlockedCommand(command) || aiExclusionCommand(command)) {
+                    AlertDialog.Builder(this).setTitle("Komut kontrolü").setMessage("Bu komut desteklenen arama kapsamında değil.")
+                        .setPositiveButton("Tamam",null).show()
+                    return@setPositiveButton
+                }
+                if(aiNeedsLocalReview(command)) {
+                    aiLocalReviewReport(command)
+                    return@setPositiveButton
+                }
                 val local=aiLocalCountryCommand(command)
                 if(local!=null) {
                     aiConfirmCommand(local,"Yerel yorumlama • PocketPal kullanılmadı. Ülke ve kategorileri onaylayın.")
