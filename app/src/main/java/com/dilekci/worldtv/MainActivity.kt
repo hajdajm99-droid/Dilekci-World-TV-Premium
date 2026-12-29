@@ -453,6 +453,7 @@ class MainActivity : Activity() {
             binding.contentDescription.text="${meta.count} kanal • ${meta.groups.count { it!="ZZ" }} ülke • Kaydetmek için OK uzun basın"
             left.action("🤖 Yapay zekâ ile kanal ara",16f) { aiCommandMenu() }
             left.action("AI arama sonucu",16f) { aiShowResult() }
+            left.action("JSON YÜKLE / KAYDET",16f) { showJsonInboxMenu() }
             left.action("PocketPal AI bağlantısı",16f) { aiSettings() }
             left.action("PocketPal bağlantı testi",16f) { pocketConnectionTest() }
             left.action("AI arama kaynakları",16f) { aiSourceMenu() }
@@ -2799,6 +2800,339 @@ class MainActivity : Activity() {
             }
         }.start()
     }
+    // Local JSON inbox: only validated metadata reports enter this archive.
+    // No repository links, plugin code, media requests or channel writes occur here.
+    // The Scanner remains the quality-test stage for authorized publisher catalogs.
+    private val jsonInboxPrefs get()=getSharedPreferences("json_inbox_reports_v1",MODE_PRIVATE)
+    private val jsonInboxPick=535
+    private val jsonInboxCap=100
+    private val jsonInboxFiles=20
+    private val jsonInboxSingleLimit=8*1024*1024
+    private val jsonInboxBatchLimit=64L*1024L*1024L
+    private var readingJsonInbox=false
+    private data class JsonInboxInfo(val kind:String,val report:String,val publisherCandidate:Boolean=false)
+
+    private fun jsonInboxRepoReport(root:JSONObject):String {
+        require(root.opt("version")==1)
+        val rows=root.getJSONArray("repos")
+        require(rows.length() in 1..250)
+        var plugins=0; var addons=0; var repos=0; var duplicates=0
+        val names=HashSet<String>()
+        for(i in 0 until rows.length()) {
+            val row=rows.getJSONObject(i)
+            val name=row.opt("name") as? String ?: error("Ad")
+            require(name.trim().isNotEmpty() && name.length<=160)
+            val platform=row.optString("platform")
+            require(platform==row.optString("type"))
+            when {
+                platform=="cloudstream" -> repos++
+                platform=="nuvio" && row.optString("nuvioKind")=="plugin" -> plugins++
+                platform=="nuvio" && row.optString("nuvioKind")=="addon" -> addons++
+                else -> error("Tür")
+            }
+            if(!names.add(name.trim().lowercase(Locale.ROOT).replace(Regex("\\s+")," "))) duplicates++
+        }
+        return "Toplam inceleme kaydı: ${rows.length()}\nNuvio Plugin: $plugins\nNuvio Addon: $addons"+
+            "\nCloudStream depo: $repos\nTekrarlanan ad: $duplicates"+
+            "\n\nYalnızca sayısal inceleme. Yayın izni ve içerik doğrulanmadı. Adresler ve kod alınmadı; eklenti etkinleştirilmedi."
+    }
+
+    // These checks mirror Scanner FINAL 184's strict local publisher prefilter.
+    // The result is a count only, not proof of rights, suitability or playback.
+    private val jsonInboxAgeRatings=setOf("all","general","family","g","tv-g","u")
+    private val jsonInboxCategories=setOf("education","egitim","documentary","documentaries","belgesel",
+        "kids","children","cocuk","weather","hava durumu","culture","kultur","science","bilim","public service","kamu","news","haber")
+    private val jsonInboxBlocked=Regex("(^|[^a-z0-9])(adult|xxx|porn|nsfw|18plus|18\\+|casino|gambling|betting|bahis|erotik|tobacco|vape|alcohol)([^a-z0-9]|\\z)")
+    private fun jsonInboxHttps(value:String):java.net.URI? {
+        if(value.length>2048 || value!=value.trim()) return null
+        return runCatching {
+            val u=java.net.URI(value)
+            val host=u.host.orEmpty().lowercase(Locale.ROOT)
+            require(u.scheme.equals("https",true) && host.isNotEmpty() && u.userInfo==null &&
+                u.rawQuery==null && u.rawFragment==null && (u.port==-1 || u.port==443))
+            require(host.matches(Regex("[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+")) &&
+                host.substringAfterLast('.').matches(Regex("[a-z][a-z0-9-]*")))
+            require(listOf(".local",".localhost",".internal",".lan",".home",".test",".invalid",".onion").none { host.endsWith(it) })
+            u
+        }.getOrNull()
+    }
+    private fun jsonInboxPublisherUrl(row:JSONObject?):String? {
+        if(row==null || row.opt("authorized")!=true || row.opt("is_nsfw")!=false) return null
+        if(listOf("country","name","website","url","category","age_rating").any { row.opt(it) !is String }) return null
+        val country=row.getString("country").trim().uppercase(Locale.ROOT)
+        val name=row.getString("name").trim()
+        val cat=java.text.Normalizer.normalize(row.getString("category").trim().lowercase(Locale.ROOT),java.text.Normalizer.Form.NFD)
+            .replace(Regex("\\p{M}"),"").replace('ı','i')
+        val age=row.getString("age_rating").trim().lowercase(Locale.ROOT)
+        if(country !in codes || name.isEmpty() || name.length>160 || name.any { Character.isISOControl(it) } ||
+            jsonInboxBlocked.containsMatchIn(name.lowercase(Locale.ROOT)) || cat !in jsonInboxCategories || age !in jsonInboxAgeRatings) return null
+        val website=jsonInboxHttps(row.getString("website")) ?: return null
+        val stream=jsonInboxHttps(row.getString("url")) ?: return null
+        val root=website.host.lowercase(Locale.ROOT).removePrefix("www.")
+        val child=stream.host.lowercase(Locale.ROOT)
+        val path=stream.path ?: return null
+        if((child!=root && !child.endsWith("."+root)) || !path.lowercase(Locale.ROOT).endsWith(".m3u8") ||
+            jsonInboxBlocked.containsMatchIn((child+"/"+path).lowercase(Locale.ROOT))) return null
+        return stream.normalize().toASCIIString()
+    }
+    private fun classifyJsonInbox(raw0:String):JsonInboxInfo {
+        val raw=raw0.removePrefix("\uFEFF").trim()
+        if(raw.startsWith("{")) {
+            val root=JSONObject(raw)
+            when(root.optString("schema")) {
+                "dilekci.catalog.review_inventory.v1" -> return JsonInboxInfo("İnceleme envanteri",summarizeReviewInventory(raw))
+                "dilekci.review.summary.v1" -> return JsonInboxInfo("Ortak inceleme özeti",parseSharedReviewSummary(raw,"Yerel JSON dosyası okundu."))
+            }
+            if(root.has("directories") && root.has("publisher_live_pages")) {
+                summarizePublisherDirectory(raw) // validate but never archive directory URLs
+                val directories=root.getJSONArray("directories")
+                val pages=root.getJSONArray("publisher_live_pages")
+                val report=StringBuilder("Kurum dizinleri: ").append(directories.length())
+                    .append("\nYayıncı sayfaları: ").append(pages.length()).append("\nM3U'ya alınan kanal: 0")
+                var shown=0
+                for(group in listOf(directories,pages)) {
+                    for(i in 0 until group.length()) {
+                        if(shown>=15) break
+                        val row=group.getJSONObject(i)
+                        val name=row.getString("name"); val region=row.getString("region")
+                        if(name.contains("://") || region.contains("://")) continue
+                        report.append("\n• ").append(name).append(" — ").append(region)
+                        shown++
+                    }
+                }
+                if(directories.length()+pages.length()>shown) report.append("\nDiğer kayıt: ").append(directories.length()+pages.length()-shown)
+                report.append("\n\nYalnızca başvuru raporu. Yayın adresleri arşivlenmedi; taramaya aktarılmadı.")
+                return JsonInboxInfo("Yayıncı başvuru dizini",report.toString())
+            }
+            if(root.has("repos") && !root.has("schema"))
+                return JsonInboxInfo("Depo / eklenti incelemesi",jsonInboxRepoReport(root))
+            error("Desteklenmeyen JSON türü")
+        }
+        if(raw.startsWith("[")) {
+            val rows=JSONArray(raw)
+            require(rows.length() in 1..50000)
+            var rejected=0; var duplicates=0; var hasPublisherFields=false
+            val urls=HashSet<String>()
+            for(i in 0 until rows.length()) {
+                val row=rows.optJSONObject(i)
+                if(row!=null && listOf("country","name","website","url").all { row.has(it) }) hasPublisherFields=true
+                val candidate=jsonInboxPublisherUrl(row)
+                if(candidate==null) rejected++ else if(!urls.add(candidate)) duplicates++
+            }
+            require(hasPublisherFields)
+            // Never import untested direct streams into World TV playback through this new menu.
+            return JsonInboxInfo("Yayıncı kataloğu ön kontrolü","Toplam satır: ${rows.length()}"+
+                "\nBiçim ve beyan filtresini geçen: ${urls.size}\nElenen: $rejected\nTekrarlanan: $duplicates"+
+                "\n\nBu yalnızca ön rapordur; yayın izni veya içerik uygunluğu doğrulanmış değildir. "+
+                "İzinleri doğrulanmış kataloglar Scanner'da kalite testinden geçirilmeli. Bu menü yayın adreslerini arşivlemez veya kanal kaydetmez.",urls.isNotEmpty())
+        }
+        error("JSON biçimi")
+    }
+    private fun jsonInboxHash(bytes:ByteArray):String =
+        java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { String.format(Locale.ROOT,"%02x",it.toInt() and 255) }
+    private fun jsonInboxLabel(uri:android.net.Uri,index:Int):String {
+        val fallback="JSON dosyası $index"
+        return runCatching {
+            val raw=contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use { c ->
+                if(c.moveToFirst()) c.getString(0) else null
+            }?.trim().orEmpty()
+            if(raw.isEmpty() || raw.contains("://") || raw.contains('/') || raw.contains('\\')) fallback
+            else raw.replace(Regex("[\\p{Cntrl}\\p{Cf}]")," ").trim().take(96).ifEmpty { fallback }
+        }.getOrDefault(fallback)
+    }
+    private fun jsonInboxReadArchive():JSONArray {
+        val rows=JSONArray(jsonInboxPrefs.getString("reports","[]") ?: "[]")
+        require(rows.length()<=jsonInboxCap)
+        val ids=HashSet<String>()
+        for(i in 0 until rows.length()) {
+            val row=rows.getJSONObject(i)
+            val id=row.getString("id")
+            require(id.matches(Regex("[0-9a-f]{64}")) && ids.add(id) && row.getString("label").length<=96 &&
+                row.getString("kind").length<=80 && row.getString("report").length<=4096 && row.getString("date").length<=40)
+        }
+        return rows
+    }
+    private fun jsonInboxReady():Boolean {
+        if(readingJsonInbox || busy || trialBusy || aiBusy || cacheSyncing || inspectingReviewInventory ||
+            readingSharedReviewSummary || readingPublisherDirectory || automaticBackupLock.get() ||
+            portableRestoreState.getBoolean("pending",false)) {
+            toast("Devam eden işlemin bitmesini bekleyin"); return false
+        }
+        return true
+    }
+    private fun showJsonInboxMenu() {
+        if(isFinishing || isDestroyed || readingJsonInbox) return
+        AlertDialog.Builder(this).setTitle("JSON yükle ve kaydet")
+            .setItems(arrayOf("JSON dosyası seç (tek / çoklu)","Kayıtlı JSON raporları","Ortak Scanner özet işlemleri")) { _,i ->
+                when(i) {
+                    0 -> if(jsonInboxReady()) {
+                        try {
+                            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE); type="*/*"
+                                putExtra(Intent.EXTRA_ALLOW_MULTIPLE,true)
+                            },jsonInboxPick)
+                        } catch(e:Exception) { toast("Dosya seçici bulunamadı") }
+                    }
+                    1 -> showJsonInboxArchive()
+                    2 -> aiScannerCompareMenu()
+                }
+            }.setNegativeButton("Kapat",null).show()
+    }
+    private fun jsonInboxResult(resultCode:Int,data:Intent?) {
+        if(resultCode!=RESULT_OK || data==null) return
+        val files=LinkedHashSet<android.net.Uri>()
+        data.data?.let { files.add(it) }
+        data.clipData?.let { clip ->
+            for(i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let { files.add(it) }
+        }
+        if(files.isEmpty() || !jsonInboxReady()) return
+        if(files.size>jsonInboxFiles) { toast("Tek seferde en fazla 20 JSON dosyası seçin."); return }
+        readJsonInbox(files.toList())
+    }
+    private fun readJsonInbox(files:List<android.net.Uri>) {
+        if(files.isEmpty() || !jsonInboxReady()) return
+        readingJsonInbox=true; busy=true
+        val stopped=java.util.concurrent.atomic.AtomicBoolean(false)
+        val progress=AlertDialog.Builder(this).setTitle("JSON dosyaları okunuyor")
+            .setMessage("Dosya türleri tanınıyor...").setCancelable(false).setNegativeButton("Durdur",null).create()
+        progress.show()
+        val stop=progress.getButton(AlertDialog.BUTTON_NEGATIVE)
+        stop.setOnClickListener {
+            stopped.set(true); stop.isEnabled=false; progress.setMessage("İptal ediliyor...")
+        }
+        Thread {
+            var added=0; var repeated=0; var rejected=0; var full=0; var candidates=0; var bytesUsed=0L
+            val filesReport=StringBuilder()
+            var savedOk=false
+            try {
+                val archive=jsonInboxReadArchive()
+                val ids=HashSet<String>()
+                for(i in 0 until archive.length()) ids.add(archive.getJSONObject(i).getString("id"))
+                files.forEachIndexed { i,uri ->
+                    if(stopped.get() || isDestroyed || isFinishing) throw java.io.IOException("İptal")
+                    val label=jsonInboxLabel(uri,i+1)
+                    runOnUiThread {
+                        if(!isDestroyed && progress.isShowing && !stopped.get()) progress.setMessage("Dosya ${i+1}/${files.size}")
+                    }
+                    try {
+                        val remaining=jsonInboxBatchLimit-bytesUsed
+                        require(remaining>0)
+                        val limit=minOf(jsonInboxSingleLimit.toLong(),remaining).toInt()
+                        val bytes=contentResolver.openInputStream(uri)?.use { input ->
+                            val out=java.io.ByteArrayOutputStream()
+                            val buffer=ByteArray(8192)
+                            while(true) {
+                                if(stopped.get() || isDestroyed || isFinishing) throw java.io.IOException("İptal")
+                                val n=input.read(buffer)
+                                if(n<0) break
+                                require(out.size()+n<=limit)
+                                if(n>0) out.write(buffer,0,n)
+                            }
+                            out.toByteArray()
+                        } ?: error("Dosya okunamadı")
+                        bytesUsed+=bytes.size.toLong()
+                        val hash=jsonInboxHash(bytes)
+                        val info=classifyJsonInbox(String(bytes,Charsets.UTF_8))
+                        require(info.report.length<=4096)
+                        val status=when {
+                            hash in ids -> { repeated++; "Önceden kayıtlı" }
+                            archive.length()>=jsonInboxCap -> { full++; "Arşiv dolu; kaydedilmedi" }
+                            else -> {
+                                archive.put(JSONObject().put("id",hash).put("label",label).put("kind",info.kind)
+                                    .put("report",info.report).put("date",java.text.SimpleDateFormat("dd.MM.yyyy HH:mm",Locale.ROOT).format(java.util.Date())))
+                                ids.add(hash); added++; "Rapor hazır"
+                            }
+                        }
+                        if(info.publisherCandidate) candidates++
+                        filesReport.append("\n• ").append(label).append("\n  ").append(info.kind).append(" — ").append(status)
+                    } catch(e:Exception) {
+                        if(stopped.get() || isDestroyed || isFinishing) throw e
+                        rejected++; filesReport.append("\n• ").append(label).append(" — okunamadı veya desteklenmeyen biçim")
+                    }
+                }
+                if(!stopped.get() && !isDestroyed && !isFinishing)
+                    savedOk=added==0 || jsonInboxPrefs.edit().putString("reports",archive.toString()).commit()
+            } catch(e:Exception) { /* An unreadable archive or canceled batch never overwrites earlier reports. */ }
+            val report="Seçilen dosya: ${files.size}\nYeni kayıtlı rapor: ${if(savedOk) added else 0}"+
+                "\nÖnceden kayıtlı: $repeated\nOkunamayan / desteklenmeyen: $rejected\nArşiv dolu: $full"+
+                "\nYayıncı ön filtresini geçen dosya: $candidates"+
+                (if(savedOk) "" else if(stopped.get()) "\nİşlem durduruldu; yeni raporlar kaydedilmedi." else "\nArşiv yazılamadı; eski raporlar değişmedi.")+
+                "\n"+filesReport+
+                (if(savedOk && added>0) "\n\nYalnızca raporlar kaydedildi. Kanal kayıtları değişmedi." else "\n\nKanal kayıtları değişmedi.")+
+                (if(candidates>0) "\nİzinleri doğrulanmış yayıncı kataloglarını Scanner'da kalite testine alabilirsiniz." else "")
+            runOnUiThread {
+                readingJsonInbox=false; busy=false
+                if(isDestroyed || isFinishing) return@runOnUiThread
+                if(progress.isShowing) progress.dismiss()
+                AlertDialog.Builder(this).setTitle("JSON yükleme sonucu").setMessage(report)
+                    .setNeutralButton("Kayıtlar") { _,_ -> showJsonInboxArchive() }
+                    .setNegativeButton("Kapat",null).show()
+            }
+        }.start()
+    }
+    private fun showJsonInboxArchive() {
+        if(readingJsonInbox || isFinishing || isDestroyed) return
+        try {
+            val rows=jsonInboxReadArchive()
+            if(rows.length()==0) {
+                AlertDialog.Builder(this).setTitle("Kayıtlı JSON raporları")
+                    .setMessage("Henüz JSON raporu kaydedilmedi.")
+                    .setPositiveButton("Tamam") { _,_ -> showJsonInboxMenu() }.show()
+                return
+            }
+            val ordered=(0 until rows.length()).reversed().map { rows.getJSONObject(it) }
+            val labels=ordered.map { it.getString("label")+"\n"+it.getString("kind")+" • "+it.getString("date") }.toTypedArray()
+            AlertDialog.Builder(this).setTitle("Kayıtlı JSON raporları (${rows.length()}/$jsonInboxCap)")
+                .setItems(labels) { _,i -> showJsonInboxRecord(ordered[i]) }
+                .setNegativeButton("Geri") { _,_ -> showJsonInboxMenu() }.show()
+        } catch(e:Exception) {
+            AlertDialog.Builder(this).setTitle("Kayıtlı JSON raporları")
+                .setMessage("Arşiv okunamadı. Üzerine yazılmadı.").setPositiveButton("Kapat",null).show()
+        }
+    }
+    private fun showJsonInboxRecord(row:JSONObject) {
+        try {
+            val label=row.getString("label")
+            val kind=row.getString("kind")
+            val report=row.getString("report")
+            val id=row.getString("id")
+            val dialog=AlertDialog.Builder(this).setTitle(label)
+                .setMessage(kind+"\n"+row.getString("date")+"\n\n"+report)
+                .setNegativeButton("Geri") { _,_ -> showJsonInboxArchive() }
+                .setNeutralButton("Raporu sil") { _,_ ->
+                    AlertDialog.Builder(this).setTitle("JSON raporunu sil")
+                        .setMessage("Yalnızca bu arşiv raporu silinecek. Asıl JSON, kanallar ve diğer kayıtlar korunacak.")
+                        .setNegativeButton("İptal") { _,_ -> showJsonInboxRecord(row) }
+                        .setPositiveButton("Sil") { _,_ -> deleteJsonInboxReport(id) }.show()
+                }
+            if(kind=="İnceleme envanteri") dialog.setPositiveButton("Yerel özete seç") { _,_ ->
+                AlertDialog.Builder(this).setTitle("İnceleme özeti seç")
+                    .setMessage("Bu rapor son yerel inceleme özeti olacak. Diğer arşiv raporları, bağlı ortak dosya ve kanallar değişmeyecek.")
+                    .setNegativeButton("İptal") { _,_ -> showJsonInboxRecord(row) }
+                    .setPositiveButton("Seç") { _,_ ->
+                        val ok=runCatching { reviewInventoryPrefs.edit().putString("report",report).commit() }.getOrDefault(false)
+                        toast(if(ok) "Yerel inceleme özeti seçildi." else "Özet seçilemedi.")
+                        showJsonInboxArchive()
+                    }.show()
+            }
+            dialog.show()
+        } catch(e:Exception) { showJsonInboxArchive() }
+    }
+    private fun deleteJsonInboxReport(id:String) {
+        if(readingJsonInbox) return
+        val ok=runCatching {
+            val old=jsonInboxReadArchive()
+            val next=JSONArray()
+            for(i in 0 until old.length()) {
+                val row=old.getJSONObject(i)
+                if(id!=row.getString("id")) next.put(row)
+            }
+            jsonInboxPrefs.edit().putString("reports",next.toString()).commit()
+        }.getOrDefault(false)
+        toast(if(ok) "Rapor silindi." else "Rapor silinemedi.")
+        showJsonInboxArchive()
+    }
+
     private fun openManagementFolder() {
         if(busy || trialBusy) { toast("Liste işlemi devam ediyor"); return }
         val target=category
@@ -2812,6 +3146,7 @@ class MainActivity : Activity() {
             cinema,series,docs -> extras.add("${vodName()} adresini değiştir" to { chooseMovieEdit() })
             trial -> { extras.add("Kanal gönder" to { chooseWorldSend() }); extras.add("Tüm deneme listesini kaydet" to { chooseWorldDestination(null) }); extras.add("Ayarlar" to { select(settings) }) }
         }
+        if(target==trial || target==iptvTrial) extras.add("JSON YÜKLE / KAYDET" to { showJsonInboxMenu() })
         if(target==iptvTrial) extras.add("Scanner'a M3U dosyası gönder" to { pickFile(533) })
         if(target==iptvTrial) extras.add("Ortak yayıncı kaynak dizini (JSON)" to { showPublisherDirectory() })
         if(target==trial || target==iptvTrial) {
@@ -4707,6 +5042,7 @@ class MainActivity : Activity() {
         l.addView(item("Sistem bilgileri",17f) { showSystemInfo(r) })
         l.addView(item("Bilgileri yenile",16f) { showSystemInfo(r) })
         l.addView(item("IPTV liste yönetimi",16f) { showSettingsLists(r) })
+        l.addView(item("JSON YÜKLE / KAYDET",16f) { showJsonInboxMenu() })
         l.addView(item("🔐 Şifreli yedek oluştur",16f) { portablePick(true) })
         l.addView(item("📂 Şifreli yedeği geri yükle",16f) { portablePick(false) })
         l.addView(item("🔄 Otomatik yedekleme ve geri yükleme",16f) { automaticMenu() })
@@ -5969,7 +6305,7 @@ class MainActivity : Activity() {
     }
     private fun pickFile(request:Int=501) { try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="*/*" },request) } catch(e:Exception) { toast("Dosya seçici bulunamadı") } }
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?) {
-        super.onActivityResult(requestCode,resultCode,data); if(requestCode==534) { publisherDirectoryResult(resultCode,data); return }; if(requestCode==533) { manualScannerFileResult(resultCode,data); return }; if(requestCode==532) { automaticFolderResult(resultCode,data); return }; if(requestCode==530 || requestCode==531) { portableDocumentResult(requestCode,resultCode,data); return }; if(requestCode==520) { aiExportResult(resultCode,data); return }; if(requestCode==521) { aiScannerInventoryResult(resultCode,data); return }; if(requestCode==522) { reviewInventoryResult(resultCode,data); return }; if(requestCode==523) { sharedReviewSummaryResult(resultCode,data); return }; if(requestCode==524) { scannerDirectSummaryResult(resultCode,data); return }; if(requestCode !in 501..512) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy || trialBusy) { toast("Liste yükleniyor"); return }; busy=true
+        super.onActivityResult(requestCode,resultCode,data); if(requestCode==jsonInboxPick) { jsonInboxResult(resultCode,data); return }; if(requestCode==534) { publisherDirectoryResult(resultCode,data); return }; if(requestCode==533) { manualScannerFileResult(resultCode,data); return }; if(requestCode==532) { automaticFolderResult(resultCode,data); return }; if(requestCode==530 || requestCode==531) { portableDocumentResult(requestCode,resultCode,data); return }; if(requestCode==520) { aiExportResult(resultCode,data); return }; if(requestCode==521) { aiScannerInventoryResult(resultCode,data); return }; if(requestCode==522) { reviewInventoryResult(resultCode,data); return }; if(requestCode==523) { sharedReviewSummaryResult(resultCode,data); return }; if(requestCode==524) { scannerDirectSummaryResult(resultCode,data); return }; if(requestCode !in 501..512) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy || trialBusy) { toast("Liste yükleniyor"); return }; busy=true
         val manualCountry=if(requestCode==502) pendingWorldCountry else null; pendingWorldCountry=null
         val progress=importStatus("M3U dosyası yükleniyor...")
         Thread { try { val filename=contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use { c -> if(c.moveToFirst()) c.getString(0) else null } ?: "M3U dosyası"
