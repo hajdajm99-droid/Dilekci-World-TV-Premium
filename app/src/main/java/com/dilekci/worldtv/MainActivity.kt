@@ -2080,6 +2080,9 @@ class MainActivity : Activity() {
             AlertDialog.Builder(this).setTitle("Komut kontrolü").setMessage(message).setPositiveButton("Tamam",null).show()
             return
         }
+        aiLocalReviewReport(plan)
+    }
+    private fun aiLocalReviewReport(plan:AiLocalReview) {
         aiBusy=true
         val progress=importStatus("Kayıtlar yerel olarak inceleniyor…")
         Thread {
@@ -2182,7 +2185,161 @@ class MainActivity : Activity() {
             }
         }.start()
     }
+    // FINAL 146: Scanner #194 shared, read-only channel-name directory.
+    // This path reads channel metadata only; it never resolves or opens streams,
+    // changes saved records, or invokes playlist import/export.
+    private var aiDirectory146Cache:JSONArray?=null
+    private var aiDirectory146CacheAt=0L
+
+    private fun aiDirectory146Metadata():JSONArray {
+        val now=android.os.SystemClock.elapsedRealtime()
+        aiDirectory146Cache?.let { if(now-aiDirectory146CacheAt<300000L) return it }
+        val connection=URL("https://iptv-org.github.io/api/channels.json").openConnection() as javax.net.ssl.HttpsURLConnection
+        connection.connectTimeout=15000
+        connection.readTimeout=20000
+        connection.instanceFollowRedirects=false
+        connection.useCaches=false
+        try {
+            if(connection.responseCode!=200) throw java.io.IOException("Katalog HTTP hatası: "+connection.responseCode)
+            val raw=connection.inputStream.use { input ->
+                java.io.ByteArrayOutputStream().use { out ->
+                    val buffer=ByteArray(8192)
+                    while(true) {
+                        val n=input.read(buffer)
+                        if(n<0) break
+                        if(out.size()+n>32*1024*1024) throw java.io.IOException("Katalog boyutu sınırı")
+                        out.write(buffer,0,n)
+                    }
+                    out.toString("UTF-8")
+                }
+            }
+            val rows=JSONArray(raw)
+            aiDirectory146Cache=rows
+            aiDirectory146CacheAt=android.os.SystemClock.elapsedRealtime()
+            return rows
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun showAiDirectory146(
+        plan:CommonAiCatalog146.CommonAiCommand,
+        data:CommonAiCatalog146.AiDirectoryResult,
+        seconds:Double,
+        initialPage:Int=0
+    ) {
+        if(isFinishing || isDestroyed) return
+        val body=LinearLayout(this).apply {
+            orientation=LinearLayout.VERTICAL
+            setPadding(dp(16),dp(8),dp(16),dp(8))
+        }
+        val summary=TextView(this).apply {
+            text=buildString {
+                append("Kapsam: ").append(plan.scope)
+                append("\nBenzersiz kanal adı: ").append(data.items.size)
+                append(" | Ülke: ").append(data.countries.size)
+                append("\nKatalog: ").append(data.sourceSize)
+                append(" | Tekrar: ").append(data.duplicates)
+                append(" | Eşleşmeyen/elenen: ").append(data.excluded)
+                append("\nSüre: ").append(String.format(Locale.ROOT,"%.2f",seconds)).append(" sn")
+                append("\nKaynak: mevcut kanal meta veri kataloğu. Yayın izni, yaş uygunluğu ve oynatma doğrulanmış değildir. Yayın adresleri yoktur; kanal kayıtları değişmez.")
+            }
+        }
+        body.addView(summary)
+        val pageLabel=TextView(this)
+        body.addView(pageLabel)
+        val rows=ListView(this)
+        body.addView(rows,LinearLayout.LayoutParams(-1,dp(250)))
+        val nav=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL }
+        val previous=Button(this).apply { text="ÖNCEKİ" }
+        val next=Button(this).apply { text="SONRAKİ" }
+        nav.addView(previous,LinearLayout.LayoutParams(0,-2,1f))
+        nav.addView(next,LinearLayout.LayoutParams(0,-2,1f))
+        body.addView(nav)
+        val pageSize=100
+        val pages=maxOf(1,(data.items.size+pageSize-1)/pageSize)
+        var page=initialPage.coerceIn(0,pages-1)
+        fun render() {
+            val from=page*pageSize
+            val to=minOf(from+pageSize,data.items.size)
+            val labels=ArrayList<String>()
+            for(i in from until to) {
+                val row=data.items[i]
+                labels.add((i+1).toString()+". "+CommonAiCatalog146.CommonAiCommand.countryName(row.country)+" • "+row.name+"\n"+CommonAiCatalog146.CommonAiCommand.join(row.groups))
+            }
+            if(labels.isEmpty()) labels.add("Uygun eşleşme bulunamadı.")
+            rows.adapter=ArrayAdapter<String>(this,android.R.layout.simple_list_item_1,labels)
+            val first=if(data.items.isEmpty()) 0 else from+1
+            pageLabel.text="Sayfa "+(page+1)+"/"+pages+" • "+first+"–"+to+" / "+data.items.size
+            previous.isEnabled=page>0
+            next.isEnabled=page+1<pages
+            rows.setSelection(0)
+        }
+        previous.setOnClickListener { if(page>0) { page--; render() } }
+        next.setOnClickListener { if(page+1<pages) { page++; render() } }
+        render()
+        AlertDialog.Builder(this).setTitle("AI • Kanal adları kataloğu").setView(body)
+            .setNeutralButton("Kategori özeti") { _,_ ->
+                val report=buildString {
+                    append("Benzersiz kanal adı: ").append(data.items.size)
+                    append("\nBir kanal birden fazla kategori içerebilir.\n")
+                    for((g,count) in data.categoryCounts) append("\n").append(g).append(": ").append(count)
+                }
+                AlertDialog.Builder(this).setTitle("Kategori özeti").setMessage(report)
+                    .setPositiveButton("Listeye dön") { _,_ -> showAiDirectory146(plan,data,seconds,page) }.show()
+            }.setPositiveButton("Tamam",null).show()
+    }
+
+    private fun aiCommonCommand146(command:String) {
+        if(aiBusy) { toast("AI araması devam ediyor"); return }
+        if(command.isEmpty() || command.length>500) {
+            toast("Geçerli bir ülke veya AI komutu yazın."); return
+        }
+        aiBusy=true
+        val progress=importStatus("AI komutu inceleniyor…")
+        Thread {
+            val started=android.os.SystemClock.elapsedRealtime()
+            val localResult=runCatching { CommonAiCatalog146.CommonAiCommand.isStoredReview(command) }
+            val local=localResult.getOrDefault(false)
+            val parsed=runCatching {
+                localResult.getOrThrow()
+                CommonAiCatalog146.CommonAiCommand.parse(command,!local)
+            }
+            val plan=parsed.getOrNull()
+            val found=if(plan!=null && !local) runCatching {
+                CommonAiCatalog146.aiDirectorySelect(aiDirectory146Metadata(),plan)
+            }.getOrNull() else null
+            val elapsed=(android.os.SystemClock.elapsedRealtime()-started)/1000.0
+            runOnUiThread {
+                aiBusy=false
+                if(isDestroyed || isFinishing) return@runOnUiThread
+                progress.dismiss()
+                if(plan==null) {
+                    val reason=parsed.exceptionOrNull()
+                    val message=if(reason is IllegalArgumentException) reason.message ?: "Komut okunamadı." else "AI komutu okunamadı."
+                    AlertDialog.Builder(this).setTitle("Komut kontrolü").setMessage(message).setPositiveButton("Tamam",null).show()
+                } else if(local) {
+                    aiLocalReviewReport(AiLocalReview(plan.countries?.toSet(),plan.scope,plan.groups.toSet(),plan.minHeight))
+                } else if(found!=null) {
+                    showAiDirectory146(plan,found,elapsed)
+                } else {
+                    AlertDialog.Builder(this).setTitle("Katalog incelemesi")
+                        .setMessage("Kanal meta veri kataloğu okunamadı. İnternet bağlantısını kontrol edip yeniden deneyin. Kanal kayıtları değişmedi.")
+                        .setPositiveButton("Tamam",null).show()
+                }
+            }
+        }.start()
+    }
+
     private fun aiCommandMenu() {
+        if(aiBusy) { toast("AI araması devam ediyor"); return }
+        val e=input("Örn. Tüm dünya kanallarını ara")
+        AlertDialog.Builder(this).setTitle("AI • Kanal adları kataloğu").setView(e)
+            .setPositiveButton("Komutu yorumla") { _,_ -> aiCommonCommand146(e.text.toString().trim()) }
+            .setNegativeButton("İptal",null).show()
+    }
+
+    private fun aiLegacyCommandMenu() {
         if(aiBusy) { toast("AI araması devam ediyor"); return }
         val endpoint=aiEndpoint(aiPrefs.getString("endpoint","").orEmpty())
         val e=input("Örn. Türkiye, Almanya kayıtlı haber")
