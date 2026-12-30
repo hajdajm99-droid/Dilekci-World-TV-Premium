@@ -452,6 +452,7 @@ class MainActivity : Activity() {
         if(category==iptvTrial) {
             binding.contentDescription.text="${meta.count} kanal • ${meta.groups.count { it!="ZZ" }} ülke • Kaydetmek için OK uzun basın"
             left.action("🤖 Yapay zekâ ile kanal ara",16f) { aiCommandMenu() }
+            left.action("AI • Onaylı M3U aktarımı",16f) { aiApprovedTransferMenu147() }
             left.action("AI arama sonucu",16f) { aiShowResult() }
             left.action("JSON YÜKLE / KAYDET",16f) { showJsonInboxMenu() }
             left.action("PocketPal AI bağlantısı",16f) { aiSettings() }
@@ -2337,6 +2338,68 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle("AI • Kanal adları kataloğu").setView(e)
             .setPositiveButton("Komutu yorumla") { _,_ -> aiCommonCommand146(e.text.toString().trim()) }
             .setNegativeButton("İptal",null).show()
+    }
+
+    // FINAL 147: separate, explicitly selected AI transfer command.
+    // Only the existing reviewed sender/receiver allowlist is eligible.
+    // The name directory is untouched; never infer playback addresses from names.
+    private fun aiApprovedTransferMenu147() {
+        if(aiBusy || busy || trialBusy) {
+            toast("Diğer liste işleminin tamamlanmasını bekleyin."); return
+        }
+        val e=input("Örn. Almanya haber kanallarını ara")
+        AlertDialog.Builder(this).setTitle("AI • Onaylı M3U aktarımı")
+            .setMessage("Yalnızca önceden incelenmiş mevcut aktarım adayları değerlendirilir. Eşleşen dosya Scanner'a gönderilir; tarama otomatik başlamaz. Katalogdaki diğer kanal adları yayın adresine dönüştürülmez.")
+            .setView(e)
+            .setPositiveButton("Eşleştir ve gönder") { _,_ ->
+                aiApprovedTransfer147(e.text.toString().trim())
+            }.setNegativeButton("İptal",null).show()
+    }
+
+    private fun aiApprovedTransfer147(command:String) {
+        if(aiBusy || busy || trialBusy) {
+            toast("Diğer liste işleminin tamamlanmasını bekleyin."); return
+        }
+        if(command.isEmpty() || command.length>500) {
+            toast("Geçerli bir ülke veya AI komutu yazın."); return
+        }
+        aiBusy=true
+        val progress=importStatus("Mevcut onaylı aktarım adayları inceleniyor…")
+        Thread {
+            val result=runCatching {
+                if(CommonAiCatalog146.CommonAiCommand.isStoredReview(command))
+                    throw IllegalArgumentException("Kayıt ve kalite incelemesini AI kanal adı kataloğunda yapın. Bu işlem ölçülmüş görüntü kalitesi vaat etmez.")
+                val plan=CommonAiCatalog146.CommonAiCommand.parse(command,true)
+                val candidates=manualScannerApproved().values
+                    .filter { ch -> (plan.countries==null || ch.country in plan.countries) && ch.group in plan.groups }
+                    .distinctBy { it.url }
+                    .sortedWith(compareBy<Channel> { it.country }.thenBy { it.name })
+                if(candidates.isEmpty()) {
+                    "Kapsam: "+plan.scope+"\nMevcut onaylı aktarım havuzunda eşleşme yok. Dosya oluşturulmadı, gönderim yapılmadı."
+                } else {
+                    val stamp=System.currentTimeMillis().toString()+"_"+java.util.UUID.randomUUID().toString().substring(0,8)
+                    val fileName="Dilekci_AI_Onayli_Aktarim_"+stamp+".m3u"
+                    val uri=saveAiDownload(fileName,candidates)
+                        ?: throw java.io.IOException("M3U dosyası güvenli şekilde oluşturulamadı.")
+                    val receipt=transferM3uWithoutOpeningScanner(uri)
+                    "Kapsam: "+plan.scope+"\nMevcut havuzda eşleşen: "+candidates.size+
+                        "\nDosya: "+fileName+"\n\n"+receipt+
+                        "\n\nYayın izni, içerik ve oynatma sonucu ayrıca doğrulanmalıdır. Yeni yayın adresi üretilmedi."
+                }
+            }
+            runOnUiThread {
+                aiBusy=false
+                if(isFinishing || isDestroyed) return@runOnUiThread
+                progress.dismiss()
+                val error=result.exceptionOrNull()
+                val message=result.getOrElse {
+                    if(error is IllegalArgumentException) error.message ?: "Komut okunamadı."
+                    else "Aktarım tamamlanamadı. Mevcut kanal kayıtları değiştirilmedi."
+                }
+                AlertDialog.Builder(this).setTitle("AI • Scanner aktarım sonucu")
+                    .setMessage(message).setPositiveButton("Tamam",null).show()
+            }
+        }.start()
     }
 
     private fun aiLegacyCommandMenu() {
