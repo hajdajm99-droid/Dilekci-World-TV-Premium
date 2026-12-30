@@ -2381,7 +2381,7 @@ class MainActivity : Activity() {
                     val fileName="Dilekci_AI_Onayli_Aktarim_"+stamp+".m3u"
                     val uri=saveAiDownload(fileName,candidates)
                         ?: throw java.io.IOException("M3U dosyası güvenli şekilde oluşturulamadı.")
-                    val receipt=transferM3uWithoutOpeningScanner(uri)
+                    val receipt=transferM3uWithoutOpeningScanner(uri,deleteAfterSaved=true)
                     "Kapsam: "+plan.scope+"\nMevcut havuzda eşleşen: "+candidates.size+
                         "\nDosya: "+fileName+"\n\n"+receipt+
                         "\n\nYayın izni, içerik ve oynatma sonucu ayrıca doğrulanmalıdır. Yeni yayın adresi üretilmedi."
@@ -2747,7 +2747,9 @@ class MainActivity : Activity() {
 
     // Background transfer only: no Intent launches Scanner. The report is
     // based on the receiver's durable folder-storage acknowledgment.
-    private fun transferM3uWithoutOpeningScanner(uri:android.net.Uri):String {
+    // FINAL 148: opt-in cleanup of this sender-created staging URI, only
+    // after the Scanner acknowledges durable storage. Other callers unchanged.
+    private fun transferM3uWithoutOpeningScanner(uri:android.net.Uri,deleteAfterSaved:Boolean=false):String {
         val target="com.dilekci.scanner.ai.pro"
         val flag=Intent.FLAG_GRANT_READ_URI_PERMISSION
         var granted=false
@@ -2763,7 +2765,12 @@ class MainActivity : Activity() {
                 val accepted=reply.getInt("accepted")
                 val excluded=reply.getInt("excluded")
                 val state=if(reply.getBoolean("already_saved")) "zaten kayıtlı" else "gönderildi ve kaydedildi"
-                "Scanner: $state • $accepted onaylı kanal • $excluded kabul edilmeyen. Tarama başlatılmadı."
+                val cleanup=if(deleteAfterSaved && accepted>0) {
+                    val removed=runCatching { applicationContext.contentResolver.delete(uri,null,null)==1 }.getOrDefault(false)
+                    if(removed) "\nWorld TV geçici aktarım dosyası silindi."
+                    else "\nScanner kaydı tamamlandı; geçici dosya temizlenemedi ve İndirilenler'de kaldı."
+                } else ""
+                "Scanner: $state • $accepted onaylı kanal • $excluded kabul edilmeyen. Tarama başlatılmadı."+cleanup
             } else {
                 val reason=reply.getString("message") ?: "Alıcı kaydı tamamlamadı."
                 "Scanner'a gönderilmedi: $reason İndirilen M3U korundu."
@@ -2793,6 +2800,22 @@ class MainActivity : Activity() {
             "https://oe24.mdn.ors.at/live/eds/oe24tv_hd/hls_nodrm/oe24tv_hd-nodrm.m3u8" to Channel("oe24 TV","https://oe24.mdn.ors.at/live/eds/oe24tv_hd/hls_nodrm/oe24tv_hd-nodrm.m3u8","AT",true,"haber"),
             "https://ms01.w24.at/W24/smil:liveevent.smil/playlist.m3u8" to Channel("W24","https://ms01.w24.at/W24/smil:liveevent.smil/playlist.m3u8","AT",true,"yerel"),
             "https://streaming14.huberwebmedia.at/LiveApp/streams/livestream.m3u8" to Channel("Tirol TV","https://streaming14.huberwebmedia.at/LiveApp/streams/livestream.m3u8","AT",true,"yerel"),
+            // DLTV public distance-learning broadcasts: https://dltv.ac.th/streaming
+            "https://cdn-live.dltv.ac.th/dltv01.m3u8" to Channel("DLTV 1","https://cdn-live.dltv.ac.th/dltv01.m3u8","TH",true,"eğitim"),
+            "https://cdn-live.dltv.ac.th/dltv02.m3u8" to Channel("DLTV 2","https://cdn-live.dltv.ac.th/dltv02.m3u8","TH",true,"eğitim"),
+            "https://cdn-live.dltv.ac.th/dltv03.m3u8" to Channel("DLTV 3","https://cdn-live.dltv.ac.th/dltv03.m3u8","TH",true,"eğitim"),
+            "https://cdn-live.dltv.ac.th/dltv04.m3u8" to Channel("DLTV 4","https://cdn-live.dltv.ac.th/dltv04.m3u8","TH",true,"eğitim"),
+            "https://cdn-live.dltv.ac.th/dltv05.m3u8" to Channel("DLTV 5","https://cdn-live.dltv.ac.th/dltv05.m3u8","TH",true,"eğitim"),
+            "https://cdn-live.dltv.ac.th/dltv06.m3u8" to Channel("DLTV 6","https://cdn-live.dltv.ac.th/dltv06.m3u8","TH",true,"eğitim"),
+            "https://cdn-live.dltv.ac.th/dltv07.m3u8" to Channel("DLTV 7","https://cdn-live.dltv.ac.th/dltv07.m3u8","TH",true,"eğitim"),
+            "https://cdn-live.dltv.ac.th/dltv08.m3u8" to Channel("DLTV 8","https://cdn-live.dltv.ac.th/dltv08.m3u8","TH",true,"eğitim"),
+            "https://cdn-live.dltv.ac.th/dltv09.m3u8" to Channel("DLTV 9","https://cdn-live.dltv.ac.th/dltv09.m3u8","TH",true,"eğitim"),
+            "https://cdn-live.dltv.ac.th/dltv10.m3u8" to Channel("DLTV 10","https://cdn-live.dltv.ac.th/dltv10.m3u8","TH",true,"eğitim"),
+            "https://cdn-live.dltv.ac.th/dltv11.m3u8" to Channel("DLTV 11","https://cdn-live.dltv.ac.th/dltv11.m3u8","TH",true,"eğitim"),
+            "https://cdn-live.dltv.ac.th/dltv12.m3u8" to Channel("DLTV 12","https://cdn-live.dltv.ac.th/dltv12.m3u8","TH",true,"eğitim"),
+            "https://cdn-live.dltv.ac.th/dltv13.m3u8" to Channel("DLTV 13","https://cdn-live.dltv.ac.th/dltv13.m3u8","TH",true,"eğitim"),
+            "https://cdn-live.dltv.ac.th/dltv14.m3u8" to Channel("DLTV 14","https://cdn-live.dltv.ac.th/dltv14.m3u8","TH",true,"eğitim"),
+            "https://cdn-live.dltv.ac.th/dltv15.m3u8" to Channel("DLTV 15","https://cdn-live.dltv.ac.th/dltv15.m3u8","TH",true,"eğitim"),
             // Publisher documents direct IPTV playback: https://tv.vectorstudios.uk/about.html
             "https://stream.vectorstudios.uk/stream/channels/ed2cdf9d-a6e6-4750-bf47-14151e113333.m3u8?mode=hls" to Channel("VectorText","https://stream.vectorstudios.uk/stream/channels/ed2cdf9d-a6e6-4750-bf47-14151e113333.m3u8?mode=hls","GB",true,"haber")
     )
