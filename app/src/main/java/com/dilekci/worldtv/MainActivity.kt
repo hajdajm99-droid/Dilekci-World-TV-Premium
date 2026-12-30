@@ -2332,11 +2332,134 @@ class MainActivity : Activity() {
         }.start()
     }
 
+    // FINAL 149: Automatically read selected public playlist indexes.
+    // Never visit arbitrary links from an index, follow redirects, download media,
+    // trust category labels from remote rows, or accept URLs outside the shared
+    // exact sender/receiver registry. Metadata lookup remains available separately.
+    private fun aiSourceRead149(index:String,eligible:Map<String,Channel>):Set<String> {
+        val connection=URL(index).openConnection() as javax.net.ssl.HttpsURLConnection
+        connection.connectTimeout=8000
+        connection.readTimeout=10000
+        connection.instanceFollowRedirects=false
+        connection.useCaches=false
+        try {
+            if(connection.responseCode!=200) throw java.io.IOException("Katalog HTTP hatası: "+connection.responseCode)
+            val maxBytes=2*1024*1024
+            if(connection.contentLength>maxBytes) throw java.io.IOException("Katalog boyutu sınırı")
+            val raw=connection.inputStream.use { input ->
+                java.io.ByteArrayOutputStream().use { output ->
+                    val buffer=ByteArray(8192)
+                    while(true) {
+                        val count=input.read(buffer)
+                        if(count<0) break
+                        if(output.size()+count>maxBytes) throw java.io.IOException("Katalog boyutu sınırı")
+                        output.write(buffer,0,count)
+                    }
+                    output.toString("UTF-8")
+                }
+            }
+            val selected=LinkedHashSet<String>()
+            var header=false
+            var pending=false
+            var rows=0
+            raw.lineSequence().forEach { value ->
+                if(value.length>65536) throw java.io.IOException("Katalog satırı sınırı")
+                val line=value.trim().removePrefix("\uFEFF")
+                if(line.isEmpty()) return@forEach
+                if(!header) {
+                    if(line!="#EXTM3U" && !line.startsWith("#EXTM3U ")) throw java.io.IOException("M3U başlığı yok")
+                    header=true
+                    return@forEach
+                }
+                if(line.startsWith("#EXT-X-")) throw java.io.IOException("Tekil HLS listesi")
+                if(line.startsWith("#EXTINF:")) { pending=true; return@forEach }
+                if(!line.startsWith("#")) {
+                    if(++rows>50000) throw java.io.IOException("Katalog kayıt sınırı")
+                    if(pending && eligible.containsKey(line)) selected.add(line)
+                }
+                pending=false
+            }
+            if(!header) throw java.io.IOException("Boş katalog")
+            return selected
+        } finally { connection.disconnect() }
+    }
+
+    private fun aiLiveSourceTransfer149(command:String) {
+        if(aiBusy || busy || trialBusy) { toast("Diğer liste işleminin tamamlanmasını bekleyin."); return }
+        if(command.isEmpty() || command.length>500) { toast("Geçerli bir ülke veya AI komutu yazın."); return }
+        aiBusy=true
+        val progress=importStatus("M3U kaynakları okunuyor…")
+        Thread {
+            val result=runCatching {
+                if(CommonAiCatalog146.CommonAiCommand.isStoredReview(command))
+                    throw IllegalArgumentException("Ölçülmüş kalite ve kayıt incelemesi için SADECE ARA seçin.")
+                val plan=CommonAiCatalog146.CommonAiCommand.parse(command,true)
+                val eligible=manualScannerApproved().filterValues {
+                    (plan.countries==null || it.country in plan.countries) && it.group in plan.groups
+                }
+                val base="https://raw.githubusercontent.com/freecasthub/public-iptv/main/"
+                val indexes=LinkedHashMap<String,String>()
+                if(eligible.isNotEmpty()) {
+                    indexes["Genel kamu kataloğu"]=base+"playlist.m3u"
+                    if(eligible.values.any { it.group=="haber" }) indexes["Haber kataloğu"]=base+"news.m3u"
+                    if(eligible.values.any { it.group=="eğitim" || it.group=="belgesel" }) indexes["Eğitim kataloğu"]=base+"education.m3u"
+                    if(eligible.values.any { it.group=="spor" }) indexes["Spor kataloğu"]=base+"sports.m3u"
+                    // Only ISO codes from the local reviewed registry are used.
+                    for(cc in eligible.values.map { it.country }.distinct().sorted()) {
+                        if(!cc.matches(Regex("[A-Z]{2}"))) continue
+                        val fileCode=if(cc=="GB") "uk" else cc.lowercase(Locale.ROOT)
+                        indexes["Ülke kataloğu: "+countryName(cc)]="https://raw.githubusercontent.com/iptv-org/iptv/master/streams/"+fileCode+".m3u"
+                    }
+                }
+                val urls=LinkedHashSet<String>()
+                var success=0
+                val failed=ArrayList<String>()
+                for((label,index) in indexes) {
+                    val read=runCatching { aiSourceRead149(index,eligible) }
+                    if(read.isSuccess) { success++; urls.addAll(read.getOrThrow()) }
+                    else failed.add(label)
+                }
+                val candidates=urls.mapNotNull { eligible[it] }.sortedWith(compareBy<Channel> { it.country }.thenBy { it.name })
+                val summary=buildString {
+                    append("Kapsam: ").append(plan.scope)
+                    append("\nOkunan M3U kaynağı: ").append(success).append("/").append(indexes.size)
+                    append("\nKaynakta bulunan ortak yayın adresi: ").append(candidates.size)
+                    append("\nMevcut ortak havuzda olup eşleşmeyen: ").append(eligible.size-candidates.size)
+                    if(failed.isNotEmpty()) append("\nOkunamayan: ").append(failed.joinToString(", "))
+                    append("\nKapsam dışı veya kayıtlı olmayan adresler gönderilmez.")
+                }
+                if(candidates.isEmpty()) summary+"\nM3U oluşturulmadı; gönderim yapılmadı."
+                else {
+                    val stamp=System.currentTimeMillis().toString()+"_"+java.util.UUID.randomUUID().toString().substring(0,8)
+                    val fileName="Dilekci_AI_Kaynak_Aktarim_"+stamp+".m3u"
+                    val uri=saveAiDownload(fileName,candidates)
+                        ?: throw java.io.IOException("M3U dosyası oluşturulamadı.")
+                    summary+"\nDosya: "+fileName+"\n"+transferM3uWithoutOpeningScanner(uri,deleteAfterSaved=true)+
+                        "\nOynatma testi Scanner'da ayrıca yapılmalıdır."
+                }
+            }
+            runOnUiThread {
+                aiBusy=false
+                if(isFinishing || isDestroyed) return@runOnUiThread
+                progress.dismiss()
+                val error=result.exceptionOrNull()
+                AlertDialog.Builder(this).setTitle("AI • M3U kaynak ve aktarım sonucu")
+                    .setMessage(result.getOrElse {
+                        if(error is IllegalArgumentException) error.message ?: "Komut okunamadı."
+                        else "Kaynak okuma veya aktarım tamamlanamadı. Başarı doğrulanmadı."
+                    }).setPositiveButton("Tamam",null).show()
+            }
+        }.start()
+    }
+
     private fun aiCommandMenu() {
         if(aiBusy) { toast("AI araması devam ediyor"); return }
-        val e=input("Örn. Tüm dünya kanallarını ara")
-        AlertDialog.Builder(this).setTitle("AI • Kanal adları kataloğu").setView(e)
-            .setPositiveButton("Komutu yorumla") { _,_ -> aiCommonCommand146(e.text.toString().trim()) }
+        val e=input("Örn. Tayland eğitim kanallarını ara")
+        AlertDialog.Builder(this).setTitle("AI • M3U kaynak ara ve aktar")
+            .setMessage("M3U kaynakları otomatik okunur. Ortak denetlenmiş adreslerle eşleşenler Scanner'a gönderilir. Tarama başlamaz. Kanal adları ayrıca incelenebilir.")
+            .setView(e)
+            .setPositiveButton("ARA VE GÖNDER") { _,_ -> aiLiveSourceTransfer149(e.text.toString().trim()) }
+            .setNeutralButton("SADECE ARA") { _,_ -> aiCommonCommand146(e.text.toString().trim()) }
             .setNegativeButton("İptal",null).show()
     }
 
@@ -2816,6 +2939,11 @@ class MainActivity : Activity() {
             "https://cdn-live.dltv.ac.th/dltv13.m3u8" to Channel("DLTV 13","https://cdn-live.dltv.ac.th/dltv13.m3u8","TH",true,"eğitim"),
             "https://cdn-live.dltv.ac.th/dltv14.m3u8" to Channel("DLTV 14","https://cdn-live.dltv.ac.th/dltv14.m3u8","TH",true,"eğitim"),
             "https://cdn-live.dltv.ac.th/dltv15.m3u8" to Channel("DLTV 15","https://cdn-live.dltv.ac.th/dltv15.m3u8","TH",true,"eğitim"),
+            // Public news/sports candidate endpoints, fixed exact matches.
+            "https://live.france24.com/hls/live/2037222-b/F24_AR_HI_HLS/master_5000.m3u8" to Channel("France 24 Arabic","https://live.france24.com/hls/live/2037222-b/F24_AR_HI_HLS/master_5000.m3u8","FR",true,"haber"),
+            "https://live.france24.com/hls/live/2037220-b/F24_ES_HI_HLS/master_5000.m3u8" to Channel("France 24 Español","https://live.france24.com/hls/live/2037220-b/F24_ES_HI_HLS/master_5000.m3u8","FR",true,"haber"),
+            "https://directes-tv-int.3catdirectes.cat/live-content/canal324-hls/master.m3u8" to Channel("3CatInfo","https://directes-tv-int.3catdirectes.cat/live-content/canal324-hls/master.m3u8","ES",true,"haber"),
+            "https://directes-tv-int.3catdirectes.cat/live-content/esport3-hls/master.m3u8" to Channel("Esport3","https://directes-tv-int.3catdirectes.cat/live-content/esport3-hls/master.m3u8","ES",true,"spor"),
             // Publisher documents direct IPTV playback: https://tv.vectorstudios.uk/about.html
             "https://stream.vectorstudios.uk/stream/channels/ed2cdf9d-a6e6-4750-bf47-14151e113333.m3u8?mode=hls" to Channel("VectorText","https://stream.vectorstudios.uk/stream/channels/ed2cdf9d-a6e6-4750-bf47-14151e113333.m3u8?mode=hls","GB",true,"haber")
     )
