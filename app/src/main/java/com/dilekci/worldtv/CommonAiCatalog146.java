@@ -122,6 +122,20 @@ final class CommonAiCatalog146 {
         }
         final Set<String> countries,groups;final String scope;final Integer minHeight;
         CommonAiCommand(Set<String> c,Set<String> g,String s,Integer h){countries=c;groups=g;scope=s;minHeight=h;}
+        // FINAL 158: the chosen M3U menu sets the intent, not individual words.
+        // Only action tokens are stripped; parse() still validates all other filters.
+        static CommonAiCommand parseM3u158(String command, boolean movies){
+            String query=command.replaceAll("(?iu)(?<![\\p{L}\\p{N}])(?:m3u8?|aktar|gonder|gönder)(?![\\p{L}\\p{N}])"," ").trim();
+            CommonAiCommand base=parse(query,true);
+            if(base.minHeight!=null)throw new IllegalArgumentException("Ölçülmüş çözünürlük için AI • Katalog / kayıt inceleme menüsünü açın.");
+            Set<String> allowed=movies?words("film dizi"):words("yerel ulusal haber belgesel spor çocuk");
+            if(!base.groups.equals(DIRECTORY)&&!allowed.containsAll(base.groups))
+                throw new IllegalArgumentException(movies?"Bu menüde yalnızca sinema ve dizi kategorileri seçilebilir.":"Sinema ve dizi için ayrı AI menüsünü açın; diğer kategoriler için uygun menüyü seçin.");
+            Set<String> selected=new LinkedHashSet<>(base.groups);
+            selected.retainAll(allowed);
+            if(selected.isEmpty())throw new IllegalArgumentException("Seçilen kategoride M3U araması yapılamıyor.");
+            return new CommonAiCommand(base.countries,selected,base.scope,null);
+        }
         static CommonAiCommand parse(String command){return parse(command,false);}
         static CommonAiCommand parse(String command,boolean directory){
             if(blocked(command))throw new IllegalArgumentException("Bu komut desteklenen kayıt incelemesi kapsamında değil.");
@@ -228,3 +242,4 @@ final class CommonAiCatalog146 {
         return new AiDirectoryResult(entries,rows.length(),skipped,duplicates);
     }
 }
+

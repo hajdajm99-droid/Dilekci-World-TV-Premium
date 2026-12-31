@@ -451,7 +451,8 @@ class MainActivity : Activity() {
     private fun renderSectionMeta(left:SectionMenu,meta:SectionMeta) {
         if(category==iptvTrial) {
             binding.contentDescription.text="${meta.count} kanal • ${meta.groups.count { it!="ZZ" }} ülke • Kaydetmek için OK uzun basın"
-            left.action("🤖 AI • Oynatılabilir M3U ara",16f) { aiCommandMenu() }
+            left.action("🤖 AI • Canlı TV M3U ara",16f) { aiCommandMenu(false) }
+            left.action("AI • Sinema ve dizi M3U ara",16f) { aiCommandMenu(true) }
             left.action("AI • Katalog / kayıt inceleme",16f) { aiMetadataMenu157() }
             left.action("AI • Onaylı M3U aktarımı",16f) { aiApprovedTransferMenu147() }
             left.action("AI arama sonucu",16f) { aiShowResult() }
@@ -2647,21 +2648,15 @@ class MainActivity : Activity() {
         )
     }
 
-    private fun aiLiveSourceTransfer149(command:String) {
+    private fun aiLiveSourceTransfer149(command:String,movies:Boolean) {
         if(aiBusy || busy || trialBusy) { toast("Diğer liste işleminin tamamlanmasını bekleyin."); return }
         if(command.isEmpty() || command.length>500) { toast("Geçerli bir ülke veya AI komutu yazın."); return }
         aiBusy=true
         val progress=importStatus("M3U kaynakları okunuyor…")
         Thread {
             val result=runCatching {
-                if(CommonAiCatalog146.CommonAiCommand.isStoredReview(command))
-                    throw IllegalArgumentException("Ölçülmüş kalite ve kayıt incelemesi için AI • Katalog / kayıt inceleme menüsünü açın.")
-                val plan=CommonAiCatalog146.CommonAiCommand.parse(command,true)
-                // FINAL 152: The playable AI workflow focuses on the requested TV categories.
-                // The directory/review command remains separate and unchanged.
-                val tvGroups=setOf("yerel","ulusal","haber","çocuk","spor","belgesel","film","dizi")
-                val requested=plan.groups.intersect(tvGroups)
-                if(requested.isEmpty()) throw IllegalArgumentException("M3U araması için yerel, ulusal, haber, çocuk, spor, belgesel, sinema veya dizi kategorisini seçin.")
+                val plan=CommonAiCatalog146.CommonAiCommand.parseM3u158(command,movies)
+                val requested=plan.groups
                 fun inScope(c:Channel):Boolean =
                     (plan.countries==null || c.country in plan.countries) && c.group in requested
                 val eligible=LinkedHashMap(manualScannerApproved().filterValues { inScope(it) })
@@ -2873,13 +2868,16 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun aiCommandMenu() {
+    private fun aiCommandMenu(movies:Boolean) {
         if(aiBusy) { toast("AI araması devam ediyor"); return }
-        val e=input("Örn. Dünya genelinde haber ve belgesel M3U bul")
-        AlertDialog.Builder(this).setTitle("AI • M3U kaynak ara ve aktar")
-            .setMessage("Tek ülke, birden fazla ülke veya dünya genelinde sekiz TV kategorisini arar. Dünya genelinde tüm ülke/bölge dizinleri sıraya alınır (katalog okuma üst süresi 5 dakika). Çoklu M3U katalogları satır satır (16 MB üst sınır) okunur. Ortak onaylı adresler ve resmî yayıncıda doğrulanan kaynaklar doğrudan kontrol edilir. Yalnızca oynatma testi başarılı yayınlardan M3U oluşturulur ve Scanner'a otomatik gönderilir. Test boyunca uygulamayı açık tutun.")
+        val example=if(movies) "Örn. Türkiye sinema" else "Örn. Tayland veya Dünya geneli haber"
+        val title=if(movies) "AI • Sinema ve dizi M3U ara" else "AI • Canlı TV M3U ara"
+        val groups=if(movies) "Sinema ve dizi" else "Ulusal, yerel, belgesel, haber, spor ve çocuk"
+        val e=input(example)
+        AlertDialog.Builder(this).setTitle(title)
+            .setMessage("$groups. Tek ülke, birden fazla ülke veya dünya geneli yazın. Kategori yazmazsanız bu menüdeki tüm kategoriler aranır. Kaynak izin ve oynatma kontrolleri otomatik uygulanır. Başarılı yayınlar M3U olarak Scanner'a gönderilir. Test boyunca uygulamayı açık tutun.")
             .setView(e)
-            .setPositiveButton("ARA, TEST ET, GÖNDER") { _,_ -> aiLiveSourceTransfer149(e.text.toString().trim()) }
+            .setPositiveButton("ARA, TEST ET, GÖNDER") { _,_ -> aiLiveSourceTransfer149(e.text.toString().trim(),movies) }
             .setNegativeButton("İptal",null).show()
     }
 
