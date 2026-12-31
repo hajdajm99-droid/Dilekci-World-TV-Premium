@@ -2392,7 +2392,11 @@ class MainActivity : Activity() {
         AiPublisher153(Channel("Çekya Parlamentosu 2 - Basın Toplantısı","https://pspcr-ott-live.ssl.cdn.cra.cz/channels/ps-stream2/playlist/cze.m3u8","CZ",true,"haber"),"https://www.psp.cz/stream/2"),
         AiPublisher153(Channel("Çekya Parlamentosu 3 - Komisyon / Seminer","https://pspcr-ott-live.ssl.cdn.cra.cz/channels/ps-stream3/playlist/cze.m3u8","CZ",true,"haber"),"https://www.psp.cz/stream/3"),
         AiPublisher153(Channel("Çekya Parlamentosu 4 - Komisyon / Seminer","https://pspcr-ott-live.ssl.cdn.cra.cz/channels/ps-stream4/playlist/cze.m3u8","CZ",true,"haber"),"https://www.psp.cz/stream/4"),
-        AiPublisher153(Channel("Çekya Parlamentosu 5 - Komisyon / Seminer","https://pspcr-ott-live.ssl.cdn.cra.cz/channels/ps-stream5/playlist/cze.m3u8","CZ",true,"haber"),"https://www.psp.cz/stream/5")
+        AiPublisher153(Channel("Çekya Parlamentosu 5 - Komisyon / Seminer","https://pspcr-ott-live.ssl.cdn.cra.cz/channels/ps-stream5/playlist/cze.m3u8","CZ",true,"haber"),"https://www.psp.cz/stream/5"),
+        AiPublisher153(Channel("RBW Regionalfernsehen","https://h056.video-stream-hosting.de/medienasa-live/_definst_/rbw_high/playlist.m3u8","DE",true,"yerel"),"https://www.rbwonline.de/rbwlivestream.php"),
+        AiPublisher153(Channel("RAN1 Regionalfernsehen","https://h056.video-stream-hosting.de/medienasa-live/_definst_/ran1_high/playlist.m3u8","DE",true,"yerel"),"https://www.ran1.de/ran1livestream.php"),
+        AiPublisher153(Channel("ERZ TV","https://erz.maximbroadcast.net/iptv/channel/1.m3u8?mode=segmenter","MX",true,"çocuk"),"https://www.estacionkustv.com/"),
+        AiPublisher153(Channel("EkusTV Junior","https://erz.maximbroadcast.net/iptv/channel/2.m3u8","MX",true,"çocuk"),"https://www.estacionkustv.com/")
     )
     private fun aiApprovedPool153():Map<String,Channel> =
         manualScannerApproved()+aiPublisherSources153().associate { it.channel.url to it.channel }
@@ -2563,7 +2567,8 @@ class MainActivity : Activity() {
         val planned:Int,
         val families:Set<String>,
         val sampledCountries:Int,
-        val nextCursor:Int?
+        val nextCursor:Int?,
+        val countryIndexes:Map<String,String>
     )
     private fun aiCatalogBatch154(countries:Set<String>?,legacy:Map<String,String>):AiCatalogBatch154 {
         val world=aiWorldCountries().filter { it.matches(Regex("[A-Z]{2}")) }.distinct()
@@ -2589,10 +2594,25 @@ class MainActivity : Activity() {
         }
         for((label,url) in legacy) if(safeSourceUrl(url)!=null) output.putIfAbsent(url,label)
         built.forEach { add(it) }
-        val batch=output.entries.take(36).map { it.value to it.key }
+        // FINAL 156: preserve the original multi-family batch, then schedule one
+        // fixed country metadata index for every ISO code in the requested scope.
+        // Index rows still cannot authorize or introduce an unreviewed stream.
+        val target=if(countries==null) world.drop(cursor)+world.take(cursor)
+            else countries.filter { it in codes }.sorted()
+        val countryIndexes=LinkedHashMap<String,String>()
+        for(cc in target) {
+            val primary=aiBuiltInSources(cc).firstOrNull { aiBuiltInCatalogName(it.url)=="IPTV-ORG" } ?: continue
+            if(safeSourceUrl(primary.url)!=null) countryIndexes[primary.url]=cc
+        }
+        val requests=LinkedHashMap<String,String>()
+        output.entries.take(36).forEach { requests[it.key]=it.value }
+        countryIndexes.forEach { (url,cc) -> requests.putIfAbsent(url,"Ülke dizini: "+countryName(cc)) }
+        val batch=requests.entries.map { it.value to it.key }
         return AiCatalogBatch154(
-            batch,output.size,batch.mapNotNull { aiBuiltInCatalogName(it.second) }.toSet(),
-            sample.size,if(countries==null && world.isNotEmpty()) (cursor+sample.size)%world.size else null
+            batch,(output.keys+countryIndexes.keys).toSet().size,
+            batch.mapNotNull { aiBuiltInCatalogName(it.second) }.toSet(),
+            sample.size,if(countries==null && world.isNotEmpty()) (cursor+sample.size)%world.size else null,
+            countryIndexes
         )
     }
 
@@ -2647,7 +2667,10 @@ class MainActivity : Activity() {
                 val batch=aiCatalogBatch154(plan.countries,indexes)
                 val urls=LinkedHashSet<String>()
                 val readFamilies=LinkedHashSet<String>()
+                val countryProcessed=LinkedHashSet<String>()
+                val countryRead=LinkedHashSet<String>()
                 var success=0
+                var processed=0
                 val failed=ArrayList<String>()
                 // Use at most two catalog readers. Each uses FINAL 149's strict
                 // response size, timeout, no-redirect, and exact-match checks.
@@ -2658,15 +2681,25 @@ class MainActivity : Activity() {
                             aiSourceRead149(index,eligible)
                         })
                     }
+                    // A world command queues every country index; stop on lifecycle
+                    // cancellation or after five minutes of catalog work.
+                    val deadline=android.os.SystemClock.elapsedRealtime()+300_000L
                     for((i,request) in batch.requests.withIndex()) {
+                        if(isFinishing || isDestroyed)
+                            throw java.util.concurrent.CancellationException("Kaynak araması kesildi; aktarım yapılmadı.")
+                        val remaining=deadline-android.os.SystemClock.elapsedRealtime()
+                        if(remaining<=0L) break
                         val (label,index)=request
                         runOnUiThread {
                             if(!isFinishing && !isDestroyed && progress.isShowing)
                                 progress.setMessage("Çoklu katalog keşfi • ${i+1}/${batch.requests.size} • $label")
                         }
-                        val read=runCatching { futures[i].get(25,java.util.concurrent.TimeUnit.SECONDS) }
+                        val read=runCatching { futures[i].get(minOf(25_000L,remaining),java.util.concurrent.TimeUnit.MILLISECONDS) }
+                        processed++
+                        batch.countryIndexes[index]?.let { countryProcessed.add(it) }
                         if(read.isSuccess) {
                             success++; urls.addAll(read.getOrThrow())
+                            batch.countryIndexes[index]?.let { countryRead.add(it) }
                             aiBuiltInCatalogName(index)?.let { readFamilies.add(it) }
                         } else {
                             futures[i].cancel(true)
@@ -2674,7 +2707,14 @@ class MainActivity : Activity() {
                         }
                     }
                 } finally { workers.shutdownNow() }
-                if(success>0) batch.nextCursor?.let { aiPrefs.edit().putInt("ai_catalog_cursor_154",it).apply() }
+                if(success>0 && plan.countries==null) {
+                    val countryTotal=aiWorldCountries().size
+                    if(countryTotal>0) {
+                        val cursor=aiPrefs.getInt("ai_catalog_cursor_154",0).coerceIn(0,countryTotal-1)
+                        val advance=if(countryProcessed.size in 1 until countryTotal) countryProcessed.size else batch.sampledCountries
+                        aiPrefs.edit().putInt("ai_catalog_cursor_154",(cursor+advance)%countryTotal).apply()
+                    }
+                }
                 // A third-party index is only a discovery signal, not a mandatory gate.
                 // Probe index matches first, then the remaining exact, previously
                 // reviewed, receiver-compatible candidates. Never infer or import
@@ -2724,7 +2764,11 @@ class MainActivity : Activity() {
                     append("\nOkunabilen katalog ailesi: ").append(readFamilies.size).append("/").append(batch.families.size)
                     if(readFamilies.isNotEmpty()) append("\nOkunan aileler: ").append(readFamilies.sorted().joinToString(", "))
                     if(batch.planned>batch.requests.size) append("\nBu tur kaynak sınırı nedeniyle bekleyen: ").append(batch.planned-batch.requests.size)
-                    if(plan.countries==null) append("\nDünya geneli dizinlere ek ülke örneği: ").append(batch.sampledCountries).append(" (ek ülke dizinleri dönüşümlü)")
+                    append("\nHedef ülke/bölge dizini: ").append(batch.countryIndexes.size)
+                    append("\nİşlenen ülke/bölge dizini: ").append(countryProcessed.size).append("/").append(batch.countryIndexes.size)
+                    append("\nOkunabilen ülke/bölge dizini: ").append(countryRead.size).append("/").append(batch.countryIndexes.size)
+                    if(processed<batch.requests.size) append("\nSüre sınırı nedeniyle bu tur işlenmeyen katalog: ").append(batch.requests.size-processed)
+                    append("\nÜlke dizini okumak, o ülkede çalışan veya izinli yayın bulunduğu anlamına gelmez.")
                     append("\nResmî yayıncıda doğrulanan yeni kaynak: ").append(publisherConfirmed).append("/").append(publishers.size)
                     if(publisherFailed.isNotEmpty()) append("\nYayıncı adresi doğrulanamayan: ").append(publisherFailed.joinToString(", "))
                     append("\nDış kataloglarda eşleşen onaylı adres: ").append(catalogMatches.size)
@@ -2750,7 +2794,10 @@ class MainActivity : Activity() {
                     }
                     val uncovered=requested.filter { group -> eligible.values.none { it.group==group } }
                     if(uncovered.isNotEmpty()) append("\nBu kapsamda onaylı kaynak bulunmayan kategoriler: ").append(uncovered.sorted().joinToString(", "))
-                    if(failed.isNotEmpty()) append("\nOkunamayan: ").append(failed.joinToString(", "))
+                    if(failed.isNotEmpty()) {
+                        append("\nOkunamayan katalog: ").append(failed.size).append(" • ").append(failed.take(12).joinToString(", "))
+                        if(failed.size>12) append(" ve ").append(failed.size-12).append(" diğer.")
+                    }
                     append("\nKapsam dışı veya kayıtlı olmayan adresler gönderilmez.")
                 }
                 if(verified.isEmpty()) summary+"\nDoğrulanmış yayın yok. M3U oluşturulmadı; gönderim yapılmadı."
@@ -2759,11 +2806,8 @@ class MainActivity : Activity() {
                     val fileName="Dilekci_AI_Dogrulanmis_"+stamp+".m3u"
                     val uri=saveAiDownload(fileName,verified)
                         ?: throw java.io.IOException("M3U dosyası oluşturulamadı.")
-                    val newPublisherUrls=publishers.map { it.channel.url }.toSet()
-                    val keepFullFile=verified.any { it.url in newPublisherUrls }
-                    val receipt=transferM3uWithoutOpeningScanner(uri,deleteAfterSaved=!keepFullFile)
+                    val receipt=transferM3uWithoutOpeningScanner(uri,deleteAfterSaved=true,expectedCount=verified.size)
                     summary+"\nDosya: "+fileName+"\n"+receipt+
-                        (if(keepFullFile) "\nYeni yayıncı kaynakları içeren tam M3U İndirilenler/Dilekci_AI klasöründe korundu; eski Scanner bunları kabul etmeyebilir." else "")+
                         "\nKısa oynatma kontrolü anlık sonucu gösterir. Scanner'ın mevcut kapsamlı kalite testi ayrıca uygulanabilir."
                 }
             }
@@ -2786,7 +2830,7 @@ class MainActivity : Activity() {
         if(aiBusy) { toast("AI araması devam ediyor"); return }
         val e=input("Örn. Dünya genelinde haber ve belgesel kanallarını bul")
         AlertDialog.Builder(this).setTitle("AI • M3U kaynak ara ve aktar")
-            .setMessage("Tek ülke, birden fazla ülke veya dünya genelinde sekiz TV kategorisini arar. Çoklu yerleşik kataloglar kapsamla eşleştirilir; ortak onaylı adresler ve resmî yayıncıda doğrulanan yeni kaynaklar doğrudan kontrol edilir. Yalnızca oynatma testi başarılı yayınlardan M3U oluşturulur ve Scanner'a otomatik gönderilir. Test boyunca uygulamayı açık tutun.")
+            .setMessage("Tek ülke, birden fazla ülke veya dünya genelinde sekiz TV kategorisini arar. Dünya genelinde tüm ülke/bölge dizinleri sıraya alınır (katalog okuma üst süresi 5 dakika). Çoklu yerleşik kataloglar kapsamla eşleştirilir; ortak onaylı adresler ve resmî yayıncıda doğrulanan yeni kaynaklar doğrudan kontrol edilir. Yalnızca oynatma testi başarılı yayınlardan M3U oluşturulur ve Scanner'a otomatik gönderilir. Test boyunca uygulamayı açık tutun.")
             .setView(e)
             .setPositiveButton("ARA, TEST ET, GÖNDER") { _,_ -> aiLiveSourceTransfer149(e.text.toString().trim()) }
             .setNeutralButton("SADECE ARA") { _,_ -> aiCommonCommand146(e.text.toString().trim()) }
@@ -3202,7 +3246,7 @@ class MainActivity : Activity() {
     // based on the receiver's durable folder-storage acknowledgment.
     // FINAL 148: opt-in cleanup of this sender-created staging URI, only
     // after the Scanner acknowledges durable storage. Other callers unchanged.
-    private fun transferM3uWithoutOpeningScanner(uri:android.net.Uri,deleteAfterSaved:Boolean=false):String {
+    private fun transferM3uWithoutOpeningScanner(uri:android.net.Uri,deleteAfterSaved:Boolean=false,expectedCount:Int?=null):String {
         val target="com.dilekci.scanner.ai.pro"
         val flag=Intent.FLAG_GRANT_READ_URI_PERMISSION
         var granted=false
@@ -3218,11 +3262,12 @@ class MainActivity : Activity() {
                 val accepted=reply.getInt("accepted")
                 val excluded=reply.getInt("excluded")
                 val state=if(reply.getBoolean("already_saved")) "zaten kayıtlı" else "gönderildi ve kaydedildi"
-                val cleanup=if(deleteAfterSaved && accepted>0) {
+                val fullReceipt=expectedCount==null || (accepted==expectedCount && excluded==0)
+                val cleanup=if(deleteAfterSaved && accepted>0 && fullReceipt) {
                     val removed=runCatching { applicationContext.contentResolver.delete(uri,null,null)==1 }.getOrDefault(false)
                     if(removed) "\nWorld TV geçici aktarım dosyası silindi."
                     else "\nScanner kaydı tamamlandı; geçici dosya temizlenemedi ve İndirilenler'de kaldı."
-                } else ""
+                } else if(deleteAfterSaved && !fullReceipt) "\nTam aktarım doğrulanmadı; geçici M3U korundu." else ""
                 "Scanner: $state • $accepted onaylı kanal • $excluded kabul edilmeyen. Tarama başlatılmadı."+cleanup
             } else {
                 val reason=reply.getString("message") ?: "Alıcı kaydı tamamlamadı."
