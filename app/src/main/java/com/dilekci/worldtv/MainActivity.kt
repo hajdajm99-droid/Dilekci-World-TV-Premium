@@ -2428,10 +2428,31 @@ class MainActivity : Activity() {
 
     // FINAL 151: bounded, silent playback proof for existing reviewed AI candidates.
     // No arbitrary addresses, catalog additions, player/record mutations, or media saving.
-    private enum class AiProbe151Result { VERIFIED, UNVERIFIED, CANCELLED }
+    private enum class AiProbe151Result { VERIFIED, UNVERIFIED, NETWORK, TIMEOUT, HTTP_ACCESS, HTTP_OTHER, CANCELLED }
+
+    // FINAL 155: classify the observed playback error without guessing its cause.
+    // Access-denied, HTTP and decoder errors are never retried or bypassed.
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun aiProbeError155(error:PlaybackException):AiProbe151Result {
+        var cause:Throwable?=error
+        repeat(12) {
+            val current=cause ?: return@repeat
+            if(current is androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException) {
+                return if(current.responseCode in setOf(401,403,451)) AiProbe151Result.HTTP_ACCESS
+                    else AiProbe151Result.HTTP_OTHER
+            }
+            cause=if(current.cause===current) null else current.cause
+        }
+        return when(error.errorCode) {
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> AiProbe151Result.NETWORK
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> AiProbe151Result.HTTP_OTHER
+            else -> AiProbe151Result.UNVERIFIED
+        }
+    }
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-    private fun aiVerifyPlayback151(channel:Channel):AiProbe151Result {
+    private fun aiVerifyPlayback151(channel:Channel,retry:Boolean=false):AiProbe151Result {
         // This method is called only from the AI worker; never block the UI.
         check(android.os.Looper.myLooper()!=android.os.Looper.getMainLooper())
         if(aiApprovedPool153()[channel.url]!=channel) return AiProbe151Result.UNVERIFIED
@@ -2461,7 +2482,7 @@ class MainActivity : Activity() {
             if(cancel.get() || isDestroyed || isFinishing || !resumed || player!=null) {
                 finish(AiProbe151Result.CANCELLED)
             } else try {
-                val deadline=android.os.SystemClock.elapsedRealtime()+15000L
+                val deadline=android.os.SystemClock.elapsedRealtime()+(if(retry) 18000L else 15000L)
                 val offscreen=androidx.media3.exoplayer.video.PlaceholderSurface.newInstanceV17(applicationContext,false)
                 output=offscreen
                 val load=androidx.media3.exoplayer.DefaultLoadControl.Builder()
@@ -2494,8 +2515,15 @@ class MainActivity : Activity() {
                             if(cancel.get() || isDestroyed || isFinishing || !resumed || player!=null) {
                                 finish(AiProbe151Result.CANCELLED); return
                             }
-                            if(now>=deadline || p.playerError!=null || p.playbackState==Player.STATE_ENDED) {
+                            val error=p.playerError
+                            if(error!=null) {
+                                finish(aiProbeError155(error)); return
+                            }
+                            if(p.playbackState==Player.STATE_ENDED) {
                                 finish(AiProbe151Result.UNVERIFIED); return
+                            }
+                            if(now>=deadline) {
+                                finish(AiProbe151Result.TIMEOUT); return
                             }
                             val counters=p.videoDecoderCounters
                             counters?.ensureUpdated()
@@ -2656,18 +2684,40 @@ class MainActivity : Activity() {
                 val order=compareBy<Channel> { it.country }.thenBy { it.name }
                 val candidates=(catalogMatches.sortedWith(order)+directOnly.sortedWith(order)).distinctBy { it.url }
                 val verified=ArrayList<Channel>()
-                var unverified=0
+                val outcomes=LinkedHashMap<Channel,AiProbe151Result>()
                 for((i,candidate) in candidates.withIndex()) {
                     runOnUiThread {
                         if(!isFinishing && !isDestroyed && progress.isShowing)
                             progress.setMessage("Oynatma kontrolü • ${i+1}/${candidates.size} • ${candidate.name}")
                     }
-                    when(aiVerifyPlayback151(candidate)) {
-                        AiProbe151Result.VERIFIED -> verified.add(candidate)
-                        AiProbe151Result.UNVERIFIED -> unverified++
-                        AiProbe151Result.CANCELLED -> throw java.util.concurrent.CancellationException("Oynatma kontrolü kesildi; M3U oluşturulmadı.")
+                    val outcome=aiVerifyPlayback151(candidate)
+                    if(outcome==AiProbe151Result.CANCELLED)
+                        throw java.util.concurrent.CancellationException("Oynatma kontrolü kesildi; M3U oluşturulmadı.")
+                    outcomes[candidate]=outcome
+                    if(outcome==AiProbe151Result.VERIFIED) verified.add(candidate)
+                }
+                // One additional attempt only for normal connection or startup timeouts.
+                // Bounded to six candidates on low-memory Android TV devices.
+                val retryable=outcomes.filterValues {
+                    it==AiProbe151Result.NETWORK || it==AiProbe151Result.TIMEOUT
+                }.keys.toList()
+                val retryBatch=retryable.take(6)
+                var recovered=0
+                for((i,candidate) in retryBatch.withIndex()) {
+                    runOnUiThread {
+                        if(!isFinishing && !isDestroyed && progress.isShowing)
+                            progress.setMessage("Geçici hata yeniden kontrolü • ${i+1}/${retryBatch.size} • ${candidate.name}")
+                    }
+                    val outcome=aiVerifyPlayback151(candidate,retry=true)
+                    if(outcome==AiProbe151Result.CANCELLED)
+                        throw java.util.concurrent.CancellationException("Oynatma kontrolü kesildi; M3U oluşturulmadı.")
+                    outcomes[candidate]=outcome
+                    if(outcome==AiProbe151Result.VERIFIED) {
+                        verified.add(candidate)
+                        recovered++
                     }
                 }
+                val unverified=outcomes.values.count { it!=AiProbe151Result.VERIFIED }
                 val summary=buildString {
                     append("Kapsam: ").append(plan.scope)
                     append("\nOkunan M3U kaynağı: ").append(success).append("/").append(batch.requests.size)
@@ -2680,8 +2730,24 @@ class MainActivity : Activity() {
                     append("\nDış kataloglarda eşleşen onaylı adres: ").append(catalogMatches.size)
                     append("\nDoğrudan kontrol edilen ek onaylı aday: ").append(directOnly.size)
                     append("\nToplam benzersiz aday: ").append(candidates.size)
+                    append("\nOnaylı aday ülkesi: ").append(eligible.values.map { it.country }.distinct().size)
+                    append("\nİlk testte doğrulanan: ").append(verified.size-recovered)
+                    append("\nGeçici hata yeniden denenen: ").append(retryBatch.size)
+                    append("\nYeniden denemede doğrulanan: ").append(recovered)
+                    if(retryable.size>retryBatch.size) append("\nBu tur yeniden deneme sınırı nedeniyle bekleyen: ").append(retryable.size-retryBatch.size)
                     append("\nOynatması kısa testte doğrulanan: ").append(verified.size)
                     append("\nDoğrulanamayan / M3U dışında: ").append(unverified)
+                    val reasonLabels=mapOf(
+                        AiProbe151Result.NETWORK to "Bağlantı hatası",
+                        AiProbe151Result.TIMEOUT to "Oynatma başlangıcı zaman aşımı",
+                        AiProbe151Result.HTTP_ACCESS to "HTTP erişim reddi (401/403/451)",
+                        AiProbe151Result.HTTP_OTHER to "Diğer HTTP hatası",
+                        AiProbe151Result.UNVERIFIED to "Diğer oynatma / görüntü hatası"
+                    )
+                    for((reason,label) in reasonLabels) {
+                        val count=outcomes.values.count { it==reason }
+                        if(count>0) append("\n  ").append(label).append(": ").append(count)
+                    }
                     val uncovered=requested.filter { group -> eligible.values.none { it.group==group } }
                     if(uncovered.isNotEmpty()) append("\nBu kapsamda onaylı kaynak bulunmayan kategoriler: ").append(uncovered.sorted().joinToString(", "))
                     if(failed.isNotEmpty()) append("\nOkunamayan: ").append(failed.joinToString(", "))
