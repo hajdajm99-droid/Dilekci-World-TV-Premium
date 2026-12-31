@@ -2384,6 +2384,48 @@ class MainActivity : Activity() {
         } finally { connection.disconnect() }
     }
 
+    // FINAL 153: publisher-documented public affairs broadcasts, AI-only.
+    // Exact addresses are reviewed separately; an external page cannot introduce new URLs.
+    private data class AiPublisher153(val channel:Channel,val proofPage:String)
+    private fun aiPublisherSources153():List<AiPublisher153> = listOf(
+        AiPublisher153(Channel("Çekya Parlamentosu 1 - Genel Kurul","https://pspcr-ott-live.ssl.cdn.cra.cz/channels/ps-stream1/playlist/cze.m3u8","CZ",true,"haber"),"https://www.psp.cz/stream/1"),
+        AiPublisher153(Channel("Çekya Parlamentosu 2 - Basın Toplantısı","https://pspcr-ott-live.ssl.cdn.cra.cz/channels/ps-stream2/playlist/cze.m3u8","CZ",true,"haber"),"https://www.psp.cz/stream/2"),
+        AiPublisher153(Channel("Çekya Parlamentosu 3 - Komisyon / Seminer","https://pspcr-ott-live.ssl.cdn.cra.cz/channels/ps-stream3/playlist/cze.m3u8","CZ",true,"haber"),"https://www.psp.cz/stream/3"),
+        AiPublisher153(Channel("Çekya Parlamentosu 4 - Komisyon / Seminer","https://pspcr-ott-live.ssl.cdn.cra.cz/channels/ps-stream4/playlist/cze.m3u8","CZ",true,"haber"),"https://www.psp.cz/stream/4"),
+        AiPublisher153(Channel("Çekya Parlamentosu 5 - Komisyon / Seminer","https://pspcr-ott-live.ssl.cdn.cra.cz/channels/ps-stream5/playlist/cze.m3u8","CZ",true,"haber"),"https://www.psp.cz/stream/5")
+    )
+    private fun aiApprovedPool153():Map<String,Channel> =
+        manualScannerApproved()+aiPublisherSources153().associate { it.channel.url to it.channel }
+
+    // A current publisher page must explicitly still contain the reviewed HTTPS address.
+    // Limit metadata requests; no redirects, arbitrary page navigation, or media downloads.
+    private fun aiPublisherProof153(source:AiPublisher153):Boolean {
+        if(source !in aiPublisherSources153()) return false
+        val conn=URL(source.proofPage).openConnection() as javax.net.ssl.HttpsURLConnection
+        conn.connectTimeout=6000
+        conn.readTimeout=8000
+        conn.instanceFollowRedirects=false
+        conn.useCaches=false
+        try {
+            if(conn.responseCode!=200) return false
+            val maxBytes=1024*1024
+            if(conn.contentLength>maxBytes) return false
+            val page=conn.inputStream.use { input ->
+                val bytes=java.io.ByteArrayOutputStream()
+                val buffer=ByteArray(8192)
+                while(true) {
+                    val count=input.read(buffer)
+                    if(count<0) break
+                    if(count==0) continue
+                    if(bytes.size()+count>maxBytes) return false
+                    bytes.write(buffer,0,count)
+                }
+                bytes.toString("UTF-8")
+            }
+            return page.contains(source.channel.url)
+        } finally { conn.disconnect() }
+    }
+
     // FINAL 151: bounded, silent playback proof for existing reviewed AI candidates.
     // No arbitrary addresses, catalog additions, player/record mutations, or media saving.
     private enum class AiProbe151Result { VERIFIED, UNVERIFIED, CANCELLED }
@@ -2392,7 +2434,7 @@ class MainActivity : Activity() {
     private fun aiVerifyPlayback151(channel:Channel):AiProbe151Result {
         // This method is called only from the AI worker; never block the UI.
         check(android.os.Looper.myLooper()!=android.os.Looper.getMainLooper())
-        if(manualScannerApproved()[channel.url]!=channel) return AiProbe151Result.UNVERIFIED
+        if(aiApprovedPool153()[channel.url]!=channel) return AiProbe151Result.UNVERIFIED
         val handler=android.os.Handler(android.os.Looper.getMainLooper())
         val latch=java.util.concurrent.CountDownLatch(1)
         val outcome=java.util.concurrent.atomic.AtomicReference<AiProbe151Result>(AiProbe151Result.UNVERIFIED)
@@ -2500,8 +2542,21 @@ class MainActivity : Activity() {
                 val tvGroups=setOf("yerel","ulusal","haber","çocuk","spor","belgesel","film","dizi")
                 val requested=plan.groups.intersect(tvGroups)
                 if(requested.isEmpty()) throw IllegalArgumentException("M3U araması için yerel, ulusal, haber, çocuk, spor, belgesel, sinema veya dizi kategorisini seçin.")
-                val eligible=manualScannerApproved().filterValues {
-                    (plan.countries==null || it.country in plan.countries) && it.group in requested
+                fun inScope(c:Channel):Boolean =
+                    (plan.countries==null || c.country in plan.countries) && c.group in requested
+                val eligible=LinkedHashMap(manualScannerApproved().filterValues { inScope(it) })
+                val publishers=aiPublisherSources153().filter { inScope(it.channel) }
+                val publisherFailed=ArrayList<String>()
+                var publisherConfirmed=0
+                for((i,source) in publishers.withIndex()) {
+                    runOnUiThread {
+                        if(!isFinishing && !isDestroyed && progress.isShowing)
+                            progress.setMessage("Resmî yayıncı kaynağı kontrolü • ${i+1}/${publishers.size}")
+                    }
+                    if(runCatching { aiPublisherProof153(source) }.getOrDefault(false)) {
+                        eligible[source.channel.url]=source.channel
+                        publisherConfirmed++
+                    } else publisherFailed.add(source.channel.name)
                 }
                 val base="https://raw.githubusercontent.com/freecasthub/public-iptv/main/"
                 val indexes=LinkedHashMap<String,String>()
@@ -2552,6 +2607,8 @@ class MainActivity : Activity() {
                 val summary=buildString {
                     append("Kapsam: ").append(plan.scope)
                     append("\nOkunan M3U kaynağı: ").append(success).append("/").append(indexes.size)
+                    append("\nResmî yayıncıda doğrulanan yeni kaynak: ").append(publisherConfirmed).append("/").append(publishers.size)
+                    if(publisherFailed.isNotEmpty()) append("\nYayıncı adresi doğrulanamayan: ").append(publisherFailed.joinToString(", "))
                     append("\nDış kataloglarda eşleşen onaylı adres: ").append(catalogMatches.size)
                     append("\nDoğrudan kontrol edilen ek onaylı aday: ").append(directOnly.size)
                     append("\nToplam benzersiz aday: ").append(candidates.size)
@@ -2568,7 +2625,11 @@ class MainActivity : Activity() {
                     val fileName="Dilekci_AI_Dogrulanmis_"+stamp+".m3u"
                     val uri=saveAiDownload(fileName,verified)
                         ?: throw java.io.IOException("M3U dosyası oluşturulamadı.")
-                    summary+"\nDosya: "+fileName+"\n"+transferM3uWithoutOpeningScanner(uri,deleteAfterSaved=true)+
+                    val newPublisherUrls=publishers.map { it.channel.url }.toSet()
+                    val keepFullFile=verified.any { it.url in newPublisherUrls }
+                    val receipt=transferM3uWithoutOpeningScanner(uri,deleteAfterSaved=!keepFullFile)
+                    summary+"\nDosya: "+fileName+"\n"+receipt+
+                        (if(keepFullFile) "\nYeni yayıncı kaynakları içeren tam M3U İndirilenler/Dilekci_AI klasöründe korundu; eski Scanner bunları kabul etmeyebilir." else "")+
                         "\nKısa oynatma kontrolü anlık sonucu gösterir. Scanner'ın mevcut kapsamlı kalite testi ayrıca uygulanabilir."
                 }
             }
@@ -2591,7 +2652,7 @@ class MainActivity : Activity() {
         if(aiBusy) { toast("AI araması devam ediyor"); return }
         val e=input("Örn. Dünya genelinde haber ve belgesel kanallarını bul")
         AlertDialog.Builder(this).setTitle("AI • M3U kaynak ara ve aktar")
-            .setMessage("Tek ülke, birden fazla ülke veya dünya genelinde sekiz TV kategorisini arar. Dış katalogdaki onaylı eşleşmelere ek olarak, ortak onaylı kaynaklar doğrudan kontrol edilir. Yalnızca oynatma testi başarılı yayınlardan M3U oluşturulur ve Scanner'a otomatik gönderilir. Test boyunca uygulamayı açık tutun.")
+            .setMessage("Tek ülke, birden fazla ülke veya dünya genelinde sekiz TV kategorisini arar. Dış kataloglara ek olarak, ortak onaylı adresler ve resmî yayıncıda doğrulanan yeni kaynaklar doğrudan kontrol edilir. Yalnızca oynatma testi başarılı yayınlardan M3U oluşturulur ve Scanner'a otomatik gönderilir. Test boyunca uygulamayı açık tutun.")
             .setView(e)
             .setPositiveButton("ARA, TEST ET, GÖNDER") { _,_ -> aiLiveSourceTransfer149(e.text.toString().trim()) }
             .setNeutralButton("SADECE ARA") { _,_ -> aiCommonCommand146(e.text.toString().trim()) }
