@@ -451,7 +451,8 @@ class MainActivity : Activity() {
     private fun renderSectionMeta(left:SectionMenu,meta:SectionMeta) {
         if(category==iptvTrial) {
             binding.contentDescription.text="${meta.count} kanal • ${meta.groups.count { it!="ZZ" }} ülke • Kaydetmek için OK uzun basın"
-            left.action("🤖 Yapay zekâ ile kanal ara",16f) { aiCommandMenu() }
+            left.action("🤖 AI • Oynatılabilir M3U ara",16f) { aiCommandMenu() }
+            left.action("AI • Katalog / kayıt inceleme",16f) { aiMetadataMenu157() }
             left.action("AI • Onaylı M3U aktarımı",16f) { aiApprovedTransferMenu147() }
             left.action("AI arama sonucu",16f) { aiShowResult() }
             left.action("JSON YÜKLE / KAYDET",16f) { showJsonInboxMenu() }
@@ -2336,7 +2337,8 @@ class MainActivity : Activity() {
     // Never visit arbitrary links from an index, follow redirects, download media,
     // trust category labels from remote rows, or accept URLs outside the shared
     // exact sender/receiver registry. Metadata lookup remains available separately.
-    private fun aiSourceRead149(index:String,eligible:Map<String,Channel>):Set<String> {
+    private data class AiM3uRead157(val matched:Set<String>,val entries:Int)
+    private fun aiSourceRead149(index:String,eligible:Map<String,Channel>):AiM3uRead157 {
         val connection=URL(index).openConnection() as javax.net.ssl.HttpsURLConnection
         connection.connectTimeout=8000
         connection.readTimeout=10000
@@ -2344,43 +2346,72 @@ class MainActivity : Activity() {
         connection.useCaches=false
         try {
             if(connection.responseCode!=200) throw java.io.IOException("Katalog HTTP hatası: "+connection.responseCode)
-            val maxBytes=2*1024*1024
-            if(connection.contentLength>maxBytes) throw java.io.IOException("Katalog boyutu sınırı")
-            val raw=connection.inputStream.use { input ->
-                java.io.ByteArrayOutputStream().use { output ->
-                    val buffer=ByteArray(8192)
-                    while(true) {
-                        val count=input.read(buffer)
-                        if(count<0) break
-                        if(output.size()+count>maxBytes) throw java.io.IOException("Katalog boyutu sınırı")
-                        output.write(buffer,0,count)
-                    }
-                    output.toString("UTF-8")
-                }
-            }
+            // FINAL 157: process large playlists incrementally instead of buffering the whole response.
+            val maxBytes=16L*1024L*1024L
+            if(connection.contentLength.toLong()>maxBytes) throw java.io.IOException("Katalog boyutu sınırı")
             val selected=LinkedHashSet<String>()
             var header=false
             var pending=false
             var rows=0
-            raw.lineSequence().forEach { value ->
-                if(value.length>65536) throw java.io.IOException("Katalog satırı sınırı")
+            var entries=0
+            fun accept(value:String) {
                 val line=value.trim().removePrefix("\uFEFF")
-                if(line.isEmpty()) return@forEach
+                if(line.isEmpty()) return
                 if(!header) {
                     if(line!="#EXTM3U" && !line.startsWith("#EXTM3U ")) throw java.io.IOException("M3U başlığı yok")
                     header=true
-                    return@forEach
+                    return
                 }
                 if(line.startsWith("#EXT-X-")) throw java.io.IOException("Tekil HLS listesi")
-                if(line.startsWith("#EXTINF:")) { pending=true; return@forEach }
+                if(line.startsWith("#EXTINF:")) { pending=true; return }
                 if(!line.startsWith("#")) {
                     if(++rows>50000) throw java.io.IOException("Katalog kayıt sınırı")
+                    if(pending && (line.startsWith("https://") || line.startsWith("http://"))) entries++
                     if(pending && eligible.containsKey(line)) selected.add(line)
+                    pending=false
                 }
-                pending=false
+                // Non-HLS comment/metadata lines do not consume the EXTINF entry.
+            }
+            connection.inputStream.use { raw ->
+                val limited=object:java.io.FilterInputStream(raw) {
+                    private var total=0L
+                    override fun read():Int {
+                        val n=raw.read()
+                        if(n>=0 && ++total>maxBytes) throw java.io.IOException("Katalog boyutu sınırı")
+                        return n
+                    }
+                    override fun read(b:ByteArray,off:Int,len:Int):Int {
+                        val n=raw.read(b,off,len)
+                        if(n>0) {
+                            total+=n
+                            if(total>maxBytes) throw java.io.IOException("Katalog boyutu sınırı")
+                        }
+                        return n
+                    }
+                }
+                java.io.InputStreamReader(limited,Charsets.UTF_8).use { reader ->
+                    val buffer=CharArray(8192)
+                    val line=StringBuilder()
+                    while(true) {
+                        if(Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException("Katalog okuması iptal edildi")
+                        val count=reader.read(buffer)
+                        if(count<0) break
+                        for(i in 0 until count) {
+                            val ch=buffer[i]
+                            if(ch=='\n' || ch=='\r') {
+                                accept(line.toString())
+                                line.setLength(0)
+                            } else {
+                                if(line.length>=65536) throw java.io.IOException("Katalog satırı sınırı")
+                                line.append(ch)
+                            }
+                        }
+                    }
+                    if(line.isNotEmpty()) accept(line.toString())
+                }
             }
             if(!header) throw java.io.IOException("Boş katalog")
-            return selected
+            return AiM3uRead157(selected,entries)
         } finally { connection.disconnect() }
     }
 
@@ -2624,7 +2655,7 @@ class MainActivity : Activity() {
         Thread {
             val result=runCatching {
                 if(CommonAiCatalog146.CommonAiCommand.isStoredReview(command))
-                    throw IllegalArgumentException("Ölçülmüş kalite ve kayıt incelemesi için SADECE ARA seçin.")
+                    throw IllegalArgumentException("Ölçülmüş kalite ve kayıt incelemesi için AI • Katalog / kayıt inceleme menüsünü açın.")
                 val plan=CommonAiCatalog146.CommonAiCommand.parse(command,true)
                 // FINAL 152: The playable AI workflow focuses on the requested TV categories.
                 // The directory/review command remains separate and unchanged.
@@ -2649,14 +2680,14 @@ class MainActivity : Activity() {
                 }
                 val base="https://raw.githubusercontent.com/freecasthub/public-iptv/main/"
                 val indexes=LinkedHashMap<String,String>()
-                if(eligible.isNotEmpty()) {
+                if(requested.isNotEmpty()) {
                     indexes["Genel kamu kataloğu"]=base+"playlist.m3u"
-                    if(eligible.values.any { it.group=="haber" }) indexes["Haber kataloğu"]=base+"news.m3u"
-                    if(eligible.values.any { it.group=="belgesel" }) indexes["Belgesel kataloğu"]=base+"documentary.m3u"
-                    if(eligible.values.any { it.group=="çocuk" }) indexes["Çocuk kataloğu"]=base+"kids.m3u"
-                    if(eligible.values.any { it.group=="film" }) indexes["Sinema kataloğu"]=base+"movies.m3u"
-                    if(eligible.values.any { it.group=="dizi" }) indexes["Dizi kataloğu"]=base+"series.m3u"
-                    if(eligible.values.any { it.group=="spor" }) indexes["Spor kataloğu"]=base+"sports.m3u"
+                    if("haber" in requested) indexes["Haber kataloğu"]=base+"news.m3u"
+                    if("belgesel" in requested) indexes["Belgesel kataloğu"]=base+"documentary.m3u"
+                    if("çocuk" in requested) indexes["Çocuk kataloğu"]=base+"kids.m3u"
+                    if("film" in requested) indexes["Sinema kataloğu"]=base+"movies.m3u"
+                    if("dizi" in requested) indexes["Dizi kataloğu"]=base+"series.m3u"
+                    if("spor" in requested) indexes["Spor kataloğu"]=base+"sports.m3u"
                     // Only ISO codes from the local reviewed registry are used.
                     for(cc in eligible.values.map { it.country }.distinct().sorted()) {
                         if(!cc.matches(Regex("[A-Z]{2}"))) continue
@@ -2670,6 +2701,7 @@ class MainActivity : Activity() {
                 val countryProcessed=LinkedHashSet<String>()
                 val countryRead=LinkedHashSet<String>()
                 var success=0
+                var rawM3uEntries=0L
                 var processed=0
                 val failed=ArrayList<String>()
                 // Use at most two catalog readers. Each uses FINAL 149's strict
@@ -2677,7 +2709,7 @@ class MainActivity : Activity() {
                 val workers=java.util.concurrent.Executors.newFixedThreadPool(2)
                 try {
                     val futures=batch.requests.map { (_,index) ->
-                        workers.submit(java.util.concurrent.Callable<Set<String>> {
+                        workers.submit(java.util.concurrent.Callable<AiM3uRead157> {
                             aiSourceRead149(index,eligible)
                         })
                     }
@@ -2698,7 +2730,9 @@ class MainActivity : Activity() {
                         processed++
                         batch.countryIndexes[index]?.let { countryProcessed.add(it) }
                         if(read.isSuccess) {
-                            success++; urls.addAll(read.getOrThrow())
+                            val catalog=read.getOrThrow()
+                            success++; urls.addAll(catalog.matched)
+                            rawM3uEntries+=catalog.entries.toLong()
                             batch.countryIndexes[index]?.let { countryRead.add(it) }
                             aiBuiltInCatalogName(index)?.let { readFamilies.add(it) }
                         } else {
@@ -2771,6 +2805,9 @@ class MainActivity : Activity() {
                     append("\nÜlke dizini okumak, o ülkede çalışan veya izinli yayın bulunduğu anlamına gelmez.")
                     append("\nResmî yayıncıda doğrulanan yeni kaynak: ").append(publisherConfirmed).append("/").append(publishers.size)
                     if(publisherFailed.isNotEmpty()) append("\nYayıncı adresi doğrulanamayan: ").append(publisherFailed.joinToString(", "))
+                    append("\nArama modu: yalnızca M3U kaynakları / yayın adresleri")
+                    append("\nBu kapsamda mevcut uygun adres havuzu: ").append(eligible.size)
+                    append("\nOkunan M3U yayın satırı (tekrarlar dahil): ").append(rawM3uEntries)
                     append("\nDış kataloglarda eşleşen onaylı adres: ").append(catalogMatches.size)
                     append("\nDoğrudan kontrol edilen ek onaylı aday: ").append(directOnly.size)
                     append("\nToplam benzersiz aday: ").append(candidates.size)
@@ -2806,9 +2843,19 @@ class MainActivity : Activity() {
                     val fileName="Dilekci_AI_Dogrulanmis_"+stamp+".m3u"
                     val uri=saveAiDownload(fileName,verified)
                         ?: throw java.io.IOException("M3U dosyası oluşturulamadı.")
-                    val receipt=transferM3uWithoutOpeningScanner(uri,deleteAfterSaved=true,expectedCount=verified.size)
-                    summary+"\nDosya: "+fileName+"\n"+receipt+
-                        "\nKısa oynatma kontrolü anlık sonucu gösterir. Scanner'ın mevcut kapsamlı kalite testi ayrıca uygulanabilir."
+                    val written=runCatching { aiVerifyWrittenM3u157(uri,verified) }
+                    if(written.isFailure) {
+                        // Do not send a file that does not exactly match the playback-verified list.
+                        val removed=runCatching { applicationContext.contentResolver.delete(uri,null,null)==1 }.getOrDefault(false)
+                        summary+"\nM3U dosyası satır/adres doğrulamasını geçemedi; Scanner'a gönderilmedi."+
+                            (if(removed) "\nGeçersiz geçici dosya silindi." else "\nGeçici dosya temizlenemedi.")
+                    } else {
+                        val receipt=transferM3uWithoutOpeningScanner(uri,deleteAfterSaved=true,expectedCount=written.getOrThrow())
+                        summary+"\nM3U'ya yazılan ve yeniden doğrulanan: "+written.getOrThrow()+"/"+verified.size+
+                            "\nM3U yazımında kayıp: 0"+
+                            "\nDosya: "+fileName+"\n"+receipt+
+                            "\nKısa oynatma kontrolü anlık sonucu gösterir. Scanner'ın mevcut kapsamlı kalite testi ayrıca uygulanabilir."
+                    }
                 }
             }
             runOnUiThread {
@@ -2828,12 +2875,22 @@ class MainActivity : Activity() {
 
     private fun aiCommandMenu() {
         if(aiBusy) { toast("AI araması devam ediyor"); return }
-        val e=input("Örn. Dünya genelinde haber ve belgesel kanallarını bul")
+        val e=input("Örn. Dünya genelinde haber ve belgesel M3U bul")
         AlertDialog.Builder(this).setTitle("AI • M3U kaynak ara ve aktar")
-            .setMessage("Tek ülke, birden fazla ülke veya dünya genelinde sekiz TV kategorisini arar. Dünya genelinde tüm ülke/bölge dizinleri sıraya alınır (katalog okuma üst süresi 5 dakika). Çoklu yerleşik kataloglar kapsamla eşleştirilir; ortak onaylı adresler ve resmî yayıncıda doğrulanan yeni kaynaklar doğrudan kontrol edilir. Yalnızca oynatma testi başarılı yayınlardan M3U oluşturulur ve Scanner'a otomatik gönderilir. Test boyunca uygulamayı açık tutun.")
+            .setMessage("Tek ülke, birden fazla ülke veya dünya genelinde sekiz TV kategorisini arar. Dünya genelinde tüm ülke/bölge dizinleri sıraya alınır (katalog okuma üst süresi 5 dakika). Çoklu M3U katalogları satır satır (16 MB üst sınır) okunur. Ortak onaylı adresler ve resmî yayıncıda doğrulanan kaynaklar doğrudan kontrol edilir. Yalnızca oynatma testi başarılı yayınlardan M3U oluşturulur ve Scanner'a otomatik gönderilir. Test boyunca uygulamayı açık tutun.")
             .setView(e)
             .setPositiveButton("ARA, TEST ET, GÖNDER") { _,_ -> aiLiveSourceTransfer149(e.text.toString().trim()) }
-            .setNeutralButton("SADECE ARA") { _,_ -> aiCommonCommand146(e.text.toString().trim()) }
+            .setNegativeButton("İptal",null).show()
+    }
+
+    // FINAL 157: keep metadata review available, but out of the M3U workflow.
+    private fun aiMetadataMenu157() {
+        if(aiBusy) { toast("AI araması devam ediyor"); return }
+        val e=input("Örn. Dünya genelinde kanal kataloğunu incele")
+        AlertDialog.Builder(this).setTitle("AI • Katalog / kayıt inceleme")
+            .setMessage("Bilgi ve kayıt incelemesi; yayın adresi oluşturmaz veya Scanner'a göndermez.")
+            .setView(e)
+            .setPositiveButton("İncele") { _,_ -> aiCommonCommand146(e.text.toString().trim()) }
             .setNegativeButton("İptal",null).show()
     }
 
@@ -3208,13 +3265,38 @@ class MainActivity : Activity() {
         }
         return ordered
     }
-    private fun writeAiM3u(writer:java.io.Writer,items:List<Channel>) {
+    private fun aiM3uExtinf157(c:Channel):String {
         fun safe(v:String)=v.replace('\r',' ').replace('\n',' ').replace('"',' ')
+        return "#EXTINF:-1 tvg-country=\"${c.country}\" group-title=\"${safe(c.group)}\",${safe(c.name)}"
+    }
+    private fun writeAiM3u(writer:java.io.Writer,items:List<Channel>) {
         writer.write("#EXTM3U\n")
         items.forEach { c ->
-            writer.write("#EXTINF:-1 tvg-country=\"${c.country}\" group-title=\"${safe(c.group)}\",${safe(c.name)}\n")
+            writer.write(aiM3uExtinf157(c)); writer.write("\n")
             writer.write(c.url); writer.write("\n")
         }
+    }
+    // FINAL 157: verify each saved M3U row, exact order and all URLs before AI transfer.
+    // Stream the text; no media fetch, no external URL probing, no duplicate buffering.
+    // The existing playback verification and canonical source policy remain unchanged.
+    private fun aiVerifyWrittenM3u157(uri:android.net.Uri,expected:List<Channel>):Int {
+        require(expected.isNotEmpty())
+        val unique=HashSet<String>()
+        val input=applicationContext.contentResolver.openInputStream(uri)
+            ?: throw java.io.IOException("M3U yeniden açılamadı.")
+        input.bufferedReader(Charsets.UTF_8).use { reader ->
+            if(reader.readLine()!="#EXTM3U") throw java.io.IOException("M3U başlık hatası.")
+            for(c in expected) {
+                if(c.country !in codes || c.url.contains('\r') || c.url.contains('\n') ||
+                    safeSourceUrl(c.url)!=c.url || !unique.add(c.url)) {
+                    throw java.io.IOException("M3U adres veya tekrar hatası.")
+                }
+                if(reader.readLine()!=aiM3uExtinf157(c) || reader.readLine()!=c.url)
+                    throw java.io.IOException("M3U kayıt eşleşme hatası.")
+            }
+            if(reader.readLine()!=null) throw java.io.IOException("M3U fazladan kayıt içeriyor.")
+        }
+        return unique.size
     }
     // Android 10+ public Downloads: publish only a fully written new file.
     private fun saveAiDownload(name:String,items:List<Channel>):android.net.Uri? {
