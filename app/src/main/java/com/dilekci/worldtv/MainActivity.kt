@@ -2384,6 +2384,107 @@ class MainActivity : Activity() {
         } finally { connection.disconnect() }
     }
 
+    // FINAL 151: bounded, silent playback proof for existing reviewed AI candidates.
+    // No arbitrary addresses, catalog additions, player/record mutations, or media saving.
+    private enum class AiProbe151Result { VERIFIED, UNVERIFIED, CANCELLED }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private fun aiVerifyPlayback151(channel:Channel):AiProbe151Result {
+        // This method is called only from the AI worker; never block the UI.
+        check(android.os.Looper.myLooper()!=android.os.Looper.getMainLooper())
+        if(manualScannerApproved()[channel.url]!=channel) return AiProbe151Result.UNVERIFIED
+        val handler=android.os.Handler(android.os.Looper.getMainLooper())
+        val latch=java.util.concurrent.CountDownLatch(1)
+        val outcome=java.util.concurrent.atomic.AtomicReference<AiProbe151Result>(AiProbe151Result.UNVERIFIED)
+        val cancel=java.util.concurrent.atomic.AtomicBoolean(false)
+        var probe:ExoPlayer?=null
+        var output:androidx.media3.exoplayer.video.PlaceholderSurface?=null
+        var tick:Runnable?=null
+        var finished=false
+        // These resources and the lifecycle checks are confined to the main looper.
+        fun finish(value:AiProbe151Result) {
+            if(finished) return
+            finished=true
+            tick?.let { handler.removeCallbacks(it) }
+            outcome.set(value)
+            try { runCatching { probe?.release() } }
+            finally {
+                probe=null
+                runCatching { output?.release() }
+                output=null
+                latch.countDown()
+            }
+        }
+        val start=Runnable {
+            if(cancel.get() || isDestroyed || isFinishing || !resumed || player!=null) {
+                finish(AiProbe151Result.CANCELLED)
+            } else try {
+                val deadline=android.os.SystemClock.elapsedRealtime()+15000L
+                val offscreen=androidx.media3.exoplayer.video.PlaceholderSurface.newInstanceV17(applicationContext,false)
+                output=offscreen
+                val load=androidx.media3.exoplayer.DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(2500,6000,1000,1500)
+                    .setTargetBufferBytes(8*1024*1024).build()
+                val p=ExoPlayer.Builder(applicationContext).setLoadControl(load).build()
+                probe=p
+                p.volume=0f
+                p.trackSelectionParameters=p.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO,true).build()
+                p.setVideoSurface(offscreen)
+                var firstFrame=false
+                var stableAt=0L
+                var basePosition=0L
+                var baseFrames=0
+                p.addListener(object:Player.Listener {
+                    override fun onRenderedFirstFrame() { firstFrame=true }
+                    override fun onIsPlayingChanged(isPlaying:Boolean) {
+                        if(!isPlaying) stableAt=0L
+                    }
+                })
+                p.setMediaItem(MediaItem.fromUri(channel.url))
+                p.prepare()
+                p.playWhenReady=true
+                tick=object:Runnable {
+                    override fun run() {
+                        if(finished) return
+                        try {
+                            val now=android.os.SystemClock.elapsedRealtime()
+                            if(cancel.get() || isDestroyed || isFinishing || !resumed || player!=null) {
+                                finish(AiProbe151Result.CANCELLED); return
+                            }
+                            if(now>=deadline || p.playerError!=null || p.playbackState==Player.STATE_ENDED) {
+                                finish(AiProbe151Result.UNVERIFIED); return
+                            }
+                            val counters=p.videoDecoderCounters
+                            counters?.ensureUpdated()
+                            val frames=counters?.renderedOutputBufferCount ?: 0
+                            val position=p.currentPosition
+                            val ready=firstFrame && p.isPlaying && p.playbackState==Player.STATE_READY &&
+                                p.videoSize.width>0 && p.videoSize.height>0 && frames>0
+                            if(!ready) stableAt=0L
+                            else if(stableAt==0L || position<basePosition || frames<baseFrames) {
+                                stableAt=now; basePosition=position; baseFrames=frames
+                            } else if(now-stableAt>=2500L && position-basePosition>=1800L && frames-baseFrames>=3) {
+                                finish(AiProbe151Result.VERIFIED); return
+                            }
+                            handler.postDelayed(this,250L)
+                        } catch(_:Exception) { finish(AiProbe151Result.UNVERIFIED) }
+                    }
+                }
+                handler.post(tick!!)
+            } catch(_:Exception) { finish(AiProbe151Result.UNVERIFIED) }
+        }
+        if(!handler.post(start)) return AiProbe151Result.CANCELLED
+        val completed=try { latch.await(25,java.util.concurrent.TimeUnit.SECONDS) }
+        catch(_:InterruptedException) { Thread.currentThread().interrupt(); false }
+        if(!completed) {
+            cancel.set(true)
+            handler.post { finish(AiProbe151Result.CANCELLED) }
+            return AiProbe151Result.CANCELLED
+        }
+        return outcome.get()
+    }
+
     private fun aiLiveSourceTransfer149(command:String) {
         if(aiBusy || busy || trialBusy) { toast("Diğer liste işleminin tamamlanmasını bekleyin."); return }
         if(command.isEmpty() || command.length>500) { toast("Geçerli bir ülke veya AI komutu yazın."); return }
@@ -2420,22 +2521,37 @@ class MainActivity : Activity() {
                     else failed.add(label)
                 }
                 val candidates=urls.mapNotNull { eligible[it] }.sortedWith(compareBy<Channel> { it.country }.thenBy { it.name })
+                val verified=ArrayList<Channel>()
+                var unverified=0
+                for((i,candidate) in candidates.withIndex()) {
+                    runOnUiThread {
+                        if(!isFinishing && !isDestroyed && progress.isShowing)
+                            progress.setMessage("Oynatma kontrolü • ${i+1}/${candidates.size} • ${candidate.name}")
+                    }
+                    when(aiVerifyPlayback151(candidate)) {
+                        AiProbe151Result.VERIFIED -> verified.add(candidate)
+                        AiProbe151Result.UNVERIFIED -> unverified++
+                        AiProbe151Result.CANCELLED -> throw java.util.concurrent.CancellationException("Oynatma kontrolü kesildi; M3U oluşturulmadı.")
+                    }
+                }
                 val summary=buildString {
                     append("Kapsam: ").append(plan.scope)
                     append("\nOkunan M3U kaynağı: ").append(success).append("/").append(indexes.size)
                     append("\nKaynakta bulunan ortak yayın adresi: ").append(candidates.size)
+                    append("\nOynatması kısa testte doğrulanan: ").append(verified.size)
+                    append("\nDoğrulanamayan / M3U dışında: ").append(unverified)
                     append("\nMevcut ortak havuzda olup eşleşmeyen: ").append(eligible.size-candidates.size)
                     if(failed.isNotEmpty()) append("\nOkunamayan: ").append(failed.joinToString(", "))
                     append("\nKapsam dışı veya kayıtlı olmayan adresler gönderilmez.")
                 }
-                if(candidates.isEmpty()) summary+"\nM3U oluşturulmadı; gönderim yapılmadı."
+                if(verified.isEmpty()) summary+"\nDoğrulanmış yayın yok. M3U oluşturulmadı; gönderim yapılmadı."
                 else {
                     val stamp=System.currentTimeMillis().toString()+"_"+java.util.UUID.randomUUID().toString().substring(0,8)
-                    val fileName="Dilekci_AI_Kaynak_Aktarim_"+stamp+".m3u"
-                    val uri=saveAiDownload(fileName,candidates)
+                    val fileName="Dilekci_AI_Dogrulanmis_"+stamp+".m3u"
+                    val uri=saveAiDownload(fileName,verified)
                         ?: throw java.io.IOException("M3U dosyası oluşturulamadı.")
                     summary+"\nDosya: "+fileName+"\n"+transferM3uWithoutOpeningScanner(uri,deleteAfterSaved=true)+
-                        "\nOynatma testi Scanner'da ayrıca yapılmalıdır."
+                        "\nKısa oynatma kontrolü anlık sonucu gösterir. Scanner'ın mevcut kapsamlı kalite testi ayrıca uygulanabilir."
                 }
             }
             runOnUiThread {
@@ -2446,6 +2562,7 @@ class MainActivity : Activity() {
                 AlertDialog.Builder(this).setTitle("AI • M3U kaynak ve aktarım sonucu")
                     .setMessage(result.getOrElse {
                         if(error is IllegalArgumentException) error.message ?: "Komut okunamadı."
+                        else if(error is java.util.concurrent.CancellationException) error.message ?: "Oynatma kontrolü kesildi."
                         else "Kaynak okuma veya aktarım tamamlanamadı. Başarı doğrulanmadı."
                     }).setPositiveButton("Tamam",null).show()
             }
@@ -2456,9 +2573,9 @@ class MainActivity : Activity() {
         if(aiBusy) { toast("AI araması devam ediyor"); return }
         val e=input("Örn. Tayland eğitim kanallarını ara")
         AlertDialog.Builder(this).setTitle("AI • M3U kaynak ara ve aktar")
-            .setMessage("M3U kaynakları otomatik okunur. Ortak denetlenmiş adreslerle eşleşenler Scanner'a gönderilir. Tarama başlamaz. Kanal adları ayrıca incelenebilir.")
+            .setMessage("Ülke veya dünya genelinde mevcut ortak onaylı kaynaklar okunur. Yalnızca kısa oynatma kontrolü başarılı yayınlardan M3U oluşturulur ve Scanner'a otomatik gönderilir. Kanal adı kataloğu ve kayıt incelemesi ayrıca kullanılabilir. Test sırasında uygulamayı açık tutun; başka yayın açmayın.")
             .setView(e)
-            .setPositiveButton("ARA VE GÖNDER") { _,_ -> aiLiveSourceTransfer149(e.text.toString().trim()) }
+            .setPositiveButton("ARA, TEST ET, GÖNDER") { _,_ -> aiLiveSourceTransfer149(e.text.toString().trim()) }
             .setNeutralButton("SADECE ARA") { _,_ -> aiCommonCommand146(e.text.toString().trim()) }
             .setNegativeButton("İptal",null).show()
     }
