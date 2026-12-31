@@ -2527,6 +2527,47 @@ class MainActivity : Activity() {
         return outcome.get()
     }
 
+    // FINAL 154: bounded multi-catalog discovery. Only built-in catalog URLs
+    // are requested here; stream URLs from catalogs are still never followed
+    // or admitted unless they match an already reviewed eligible address.
+    private data class AiCatalogBatch154(
+        val requests:List<Pair<String,String>>,
+        val planned:Int,
+        val families:Set<String>,
+        val sampledCountries:Int,
+        val nextCursor:Int?
+    )
+    private fun aiCatalogBatch154(countries:Set<String>?,legacy:Map<String,String>):AiCatalogBatch154 {
+        val world=aiWorldCountries().filter { it.matches(Regex("[A-Z]{2}")) }.distinct()
+        val cursor=if(world.isEmpty()) 0 else aiPrefs.getInt("ai_catalog_cursor_154",0).coerceIn(0,world.lastIndex)
+        // Worldwide indexes cover the whole scope. Additional country-specific
+        // indexes are rotated in bounded batches, not misreported as a full census.
+        val sample=if(countries==null) (world.drop(cursor)+world.take(cursor)).take(4)
+            else countries.filter { it in codes }.sorted()
+        val regional=if(countries==null) listOf("ES","DE","BR").flatMap { cc ->
+            aiBuiltInSources(cc).filter { aiBuiltInCatalogName(it.url) in setOf("TDTChannels","Kodinerds","IPTV-COM") }
+        } else emptyList()
+        val built=(sample.flatMap { aiBuiltInSources(it) }+regional).distinctBy { it.url }
+        val output=LinkedHashMap<String,String>()
+        // Prioritize one representative of every relevant catalog family, then
+        // the existing category/country indexes, then additional country indexes.
+        fun add(source:AiSource) {
+            val family=aiBuiltInCatalogName(source.url) ?: return
+            if(safeSourceUrl(source.url)==null) return
+            output.putIfAbsent(source.url,family+" • "+if(source.country=="ALL") "Dünya" else countryName(source.country))
+        }
+        built.groupBy { aiBuiltInCatalogName(it.url) }.values.forEach { family ->
+            family.firstOrNull()?.let { add(it) }
+        }
+        for((label,url) in legacy) if(safeSourceUrl(url)!=null) output.putIfAbsent(url,label)
+        built.forEach { add(it) }
+        val batch=output.entries.take(36).map { it.value to it.key }
+        return AiCatalogBatch154(
+            batch,output.size,batch.mapNotNull { aiBuiltInCatalogName(it.second) }.toSet(),
+            sample.size,if(countries==null && world.isNotEmpty()) (cursor+sample.size)%world.size else null
+        )
+    }
+
     private fun aiLiveSourceTransfer149(command:String) {
         if(aiBusy || busy || trialBusy) { toast("Diğer liste işleminin tamamlanmasını bekleyin."); return }
         if(command.isEmpty() || command.length>500) { toast("Geçerli bir ülke veya AI komutu yazın."); return }
@@ -2575,14 +2616,37 @@ class MainActivity : Activity() {
                         indexes["Ülke kataloğu: "+countryName(cc)]="https://raw.githubusercontent.com/iptv-org/iptv/master/streams/"+fileCode+".m3u"
                     }
                 }
+                val batch=aiCatalogBatch154(plan.countries,indexes)
                 val urls=LinkedHashSet<String>()
+                val readFamilies=LinkedHashSet<String>()
                 var success=0
                 val failed=ArrayList<String>()
-                for((label,index) in indexes) {
-                    val read=runCatching { aiSourceRead149(index,eligible) }
-                    if(read.isSuccess) { success++; urls.addAll(read.getOrThrow()) }
-                    else failed.add(label)
-                }
+                // Use at most two catalog readers. Each uses FINAL 149's strict
+                // response size, timeout, no-redirect, and exact-match checks.
+                val workers=java.util.concurrent.Executors.newFixedThreadPool(2)
+                try {
+                    val futures=batch.requests.map { (_,index) ->
+                        workers.submit(java.util.concurrent.Callable<Set<String>> {
+                            aiSourceRead149(index,eligible)
+                        })
+                    }
+                    for((i,request) in batch.requests.withIndex()) {
+                        val (label,index)=request
+                        runOnUiThread {
+                            if(!isFinishing && !isDestroyed && progress.isShowing)
+                                progress.setMessage("Çoklu katalog keşfi • ${i+1}/${batch.requests.size} • $label")
+                        }
+                        val read=runCatching { futures[i].get(25,java.util.concurrent.TimeUnit.SECONDS) }
+                        if(read.isSuccess) {
+                            success++; urls.addAll(read.getOrThrow())
+                            aiBuiltInCatalogName(index)?.let { readFamilies.add(it) }
+                        } else {
+                            futures[i].cancel(true)
+                            failed.add(label)
+                        }
+                    }
+                } finally { workers.shutdownNow() }
+                if(success>0) batch.nextCursor?.let { aiPrefs.edit().putInt("ai_catalog_cursor_154",it).apply() }
                 // A third-party index is only a discovery signal, not a mandatory gate.
                 // Probe index matches first, then the remaining exact, previously
                 // reviewed, receiver-compatible candidates. Never infer or import
@@ -2606,7 +2670,11 @@ class MainActivity : Activity() {
                 }
                 val summary=buildString {
                     append("Kapsam: ").append(plan.scope)
-                    append("\nOkunan M3U kaynağı: ").append(success).append("/").append(indexes.size)
+                    append("\nOkunan M3U kaynağı: ").append(success).append("/").append(batch.requests.size)
+                    append("\nOkunabilen katalog ailesi: ").append(readFamilies.size).append("/").append(batch.families.size)
+                    if(readFamilies.isNotEmpty()) append("\nOkunan aileler: ").append(readFamilies.sorted().joinToString(", "))
+                    if(batch.planned>batch.requests.size) append("\nBu tur kaynak sınırı nedeniyle bekleyen: ").append(batch.planned-batch.requests.size)
+                    if(plan.countries==null) append("\nDünya geneli dizinlere ek ülke örneği: ").append(batch.sampledCountries).append(" (ek ülke dizinleri dönüşümlü)")
                     append("\nResmî yayıncıda doğrulanan yeni kaynak: ").append(publisherConfirmed).append("/").append(publishers.size)
                     if(publisherFailed.isNotEmpty()) append("\nYayıncı adresi doğrulanamayan: ").append(publisherFailed.joinToString(", "))
                     append("\nDış kataloglarda eşleşen onaylı adres: ").append(catalogMatches.size)
@@ -2652,7 +2720,7 @@ class MainActivity : Activity() {
         if(aiBusy) { toast("AI araması devam ediyor"); return }
         val e=input("Örn. Dünya genelinde haber ve belgesel kanallarını bul")
         AlertDialog.Builder(this).setTitle("AI • M3U kaynak ara ve aktar")
-            .setMessage("Tek ülke, birden fazla ülke veya dünya genelinde sekiz TV kategorisini arar. Dış kataloglara ek olarak, ortak onaylı adresler ve resmî yayıncıda doğrulanan yeni kaynaklar doğrudan kontrol edilir. Yalnızca oynatma testi başarılı yayınlardan M3U oluşturulur ve Scanner'a otomatik gönderilir. Test boyunca uygulamayı açık tutun.")
+            .setMessage("Tek ülke, birden fazla ülke veya dünya genelinde sekiz TV kategorisini arar. Çoklu yerleşik kataloglar kapsamla eşleştirilir; ortak onaylı adresler ve resmî yayıncıda doğrulanan yeni kaynaklar doğrudan kontrol edilir. Yalnızca oynatma testi başarılı yayınlardan M3U oluşturulur ve Scanner'a otomatik gönderilir. Test boyunca uygulamayı açık tutun.")
             .setView(e)
             .setPositiveButton("ARA, TEST ET, GÖNDER") { _,_ -> aiLiveSourceTransfer149(e.text.toString().trim()) }
             .setNeutralButton("SADECE ARA") { _,_ -> aiCommonCommand146(e.text.toString().trim()) }
