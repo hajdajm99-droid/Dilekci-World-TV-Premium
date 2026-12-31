@@ -2495,15 +2495,23 @@ class MainActivity : Activity() {
                 if(CommonAiCatalog146.CommonAiCommand.isStoredReview(command))
                     throw IllegalArgumentException("Ölçülmüş kalite ve kayıt incelemesi için SADECE ARA seçin.")
                 val plan=CommonAiCatalog146.CommonAiCommand.parse(command,true)
+                // FINAL 152: The playable AI workflow focuses on the requested TV categories.
+                // The directory/review command remains separate and unchanged.
+                val tvGroups=setOf("yerel","ulusal","haber","çocuk","spor","belgesel","film","dizi")
+                val requested=plan.groups.intersect(tvGroups)
+                if(requested.isEmpty()) throw IllegalArgumentException("M3U araması için yerel, ulusal, haber, çocuk, spor, belgesel, sinema veya dizi kategorisini seçin.")
                 val eligible=manualScannerApproved().filterValues {
-                    (plan.countries==null || it.country in plan.countries) && it.group in plan.groups
+                    (plan.countries==null || it.country in plan.countries) && it.group in requested
                 }
                 val base="https://raw.githubusercontent.com/freecasthub/public-iptv/main/"
                 val indexes=LinkedHashMap<String,String>()
                 if(eligible.isNotEmpty()) {
                     indexes["Genel kamu kataloğu"]=base+"playlist.m3u"
                     if(eligible.values.any { it.group=="haber" }) indexes["Haber kataloğu"]=base+"news.m3u"
-                    if(eligible.values.any { it.group=="eğitim" || it.group=="belgesel" }) indexes["Eğitim kataloğu"]=base+"education.m3u"
+                    if(eligible.values.any { it.group=="belgesel" }) indexes["Belgesel kataloğu"]=base+"documentary.m3u"
+                    if(eligible.values.any { it.group=="çocuk" }) indexes["Çocuk kataloğu"]=base+"kids.m3u"
+                    if(eligible.values.any { it.group=="film" }) indexes["Sinema kataloğu"]=base+"movies.m3u"
+                    if(eligible.values.any { it.group=="dizi" }) indexes["Dizi kataloğu"]=base+"series.m3u"
                     if(eligible.values.any { it.group=="spor" }) indexes["Spor kataloğu"]=base+"sports.m3u"
                     // Only ISO codes from the local reviewed registry are used.
                     for(cc in eligible.values.map { it.country }.distinct().sorted()) {
@@ -2520,7 +2528,14 @@ class MainActivity : Activity() {
                     if(read.isSuccess) { success++; urls.addAll(read.getOrThrow()) }
                     else failed.add(label)
                 }
-                val candidates=urls.mapNotNull { eligible[it] }.sortedWith(compareBy<Channel> { it.country }.thenBy { it.name })
+                // A third-party index is only a discovery signal, not a mandatory gate.
+                // Probe index matches first, then the remaining exact, previously
+                // reviewed, receiver-compatible candidates. Never infer or import
+                // an unreviewed URL from an index or a channel name.
+                val catalogMatches=urls.mapNotNull { eligible[it] }
+                val directOnly=eligible.values.filter { it.url !in urls }
+                val order=compareBy<Channel> { it.country }.thenBy { it.name }
+                val candidates=(catalogMatches.sortedWith(order)+directOnly.sortedWith(order)).distinctBy { it.url }
                 val verified=ArrayList<Channel>()
                 var unverified=0
                 for((i,candidate) in candidates.withIndex()) {
@@ -2537,10 +2552,13 @@ class MainActivity : Activity() {
                 val summary=buildString {
                     append("Kapsam: ").append(plan.scope)
                     append("\nOkunan M3U kaynağı: ").append(success).append("/").append(indexes.size)
-                    append("\nKaynakta bulunan ortak yayın adresi: ").append(candidates.size)
+                    append("\nDış kataloglarda eşleşen onaylı adres: ").append(catalogMatches.size)
+                    append("\nDoğrudan kontrol edilen ek onaylı aday: ").append(directOnly.size)
+                    append("\nToplam benzersiz aday: ").append(candidates.size)
                     append("\nOynatması kısa testte doğrulanan: ").append(verified.size)
                     append("\nDoğrulanamayan / M3U dışında: ").append(unverified)
-                    append("\nMevcut ortak havuzda olup eşleşmeyen: ").append(eligible.size-candidates.size)
+                    val uncovered=requested.filter { group -> eligible.values.none { it.group==group } }
+                    if(uncovered.isNotEmpty()) append("\nBu kapsamda onaylı kaynak bulunmayan kategoriler: ").append(uncovered.sorted().joinToString(", "))
                     if(failed.isNotEmpty()) append("\nOkunamayan: ").append(failed.joinToString(", "))
                     append("\nKapsam dışı veya kayıtlı olmayan adresler gönderilmez.")
                 }
@@ -2571,9 +2589,9 @@ class MainActivity : Activity() {
 
     private fun aiCommandMenu() {
         if(aiBusy) { toast("AI araması devam ediyor"); return }
-        val e=input("Örn. Tayland eğitim kanallarını ara")
+        val e=input("Örn. Dünya genelinde haber ve belgesel kanallarını bul")
         AlertDialog.Builder(this).setTitle("AI • M3U kaynak ara ve aktar")
-            .setMessage("Ülke veya dünya genelinde mevcut ortak onaylı kaynaklar okunur. Yalnızca kısa oynatma kontrolü başarılı yayınlardan M3U oluşturulur ve Scanner'a otomatik gönderilir. Kanal adı kataloğu ve kayıt incelemesi ayrıca kullanılabilir. Test sırasında uygulamayı açık tutun; başka yayın açmayın.")
+            .setMessage("Tek ülke, birden fazla ülke veya dünya genelinde sekiz TV kategorisini arar. Dış katalogdaki onaylı eşleşmelere ek olarak, ortak onaylı kaynaklar doğrudan kontrol edilir. Yalnızca oynatma testi başarılı yayınlardan M3U oluşturulur ve Scanner'a otomatik gönderilir. Test boyunca uygulamayı açık tutun.")
             .setView(e)
             .setPositiveButton("ARA, TEST ET, GÖNDER") { _,_ -> aiLiveSourceTransfer149(e.text.toString().trim()) }
             .setNeutralButton("SADECE ARA") { _,_ -> aiCommonCommand146(e.text.toString().trim()) }
