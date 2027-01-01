@@ -19,6 +19,8 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 
 class MainActivity : Activity() {
+    // FINAL 159: AI workflows disabled; retain stored settings and backup compatibility.
+    private val aiEnabled = false
     private lateinit var binding: ActivityMainBinding
     private var homeVisible = false
     private var homeGrid: GridView? = null
@@ -451,17 +453,24 @@ class MainActivity : Activity() {
     private fun renderSectionMeta(left:SectionMenu,meta:SectionMeta) {
         if(category==iptvTrial) {
             binding.contentDescription.text="${meta.count} kanal • ${meta.groups.count { it!="ZZ" }} ülke • Kaydetmek için OK uzun basın"
-            left.action("🤖 AI • Canlı TV M3U ara",16f) { aiCommandMenu(false) }
-            left.action("AI • Sinema ve dizi M3U ara",16f) { aiCommandMenu(true) }
-            left.action("AI • Katalog / kayıt inceleme",16f) { aiMetadataMenu157() }
-            left.action("AI • Onaylı M3U aktarımı",16f) { aiApprovedTransferMenu147() }
-            left.action("AI arama sonucu",16f) { aiShowResult() }
+            if(aiEnabled) {
+                left.action("🤖 AI • Canlı TV M3U ara",16f) { aiCommandMenu(false) }
+                left.action("AI • Sinema ve dizi M3U ara",16f) { aiCommandMenu(true) }
+                left.action("AI • Katalog / kayıt inceleme",16f) { aiMetadataMenu157() }
+                left.action("AI • Onaylı M3U aktarımı",16f) { aiApprovedTransferMenu147() }
+                left.action("AI arama sonucu",16f) { aiShowResult() }
+            }
             left.action("JSON YÜKLE / KAYDET",16f) { showJsonInboxMenu() }
-            left.action("PocketPal AI bağlantısı",16f) { aiSettings() }
-            left.action("PocketPal bağlantı testi",16f) { pocketConnectionTest() }
-            left.action("AI arama kaynakları",16f) { aiSourceMenu() }
-            left.action("Çoklu katalog ve ülke şablonları",16f) { aiCatalogMenu() }
-            left.action("Web kaynak keşfi",16f) { aiWebSettings() }
+            if(aiEnabled) {
+                left.action("PocketPal AI bağlantısı",16f) { aiSettings() }
+                left.action("PocketPal bağlantı testi",16f) { pocketConnectionTest() }
+                left.action("AI arama kaynakları",16f) { aiSourceMenu() }
+                left.action("Çoklu katalog ve ülke şablonları",16f) { aiCatalogMenu() }
+                left.action("Web kaynak keşfi",16f) { aiWebSettings() }
+            } else {
+                // Existing official live player is independent of AI and Scanner.
+                left.action("📺 Resmî canlı yayınlar (EBS / EBS+)",16f) { showOfficialLiveMenu() }
+            }
             left.action("Tüm Kanallar",16f) { iptvTrialCountry="ALL"; trialQuery=""; renderRight() }
             left.heading("ÜLKELER")
             if(iptvTrialCountry!="ALL" && iptvTrialCountry !in meta.groups) iptvTrialCountry="ALL"
@@ -606,6 +615,7 @@ class MainActivity : Activity() {
         } catch(e:Exception) { null }
     }
     private fun aiSettings() {
+        if(!aiEnabled) return
         if(aiBusy) { toast("AI işlemi devam ediyor"); return }
         val box=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(16),0,dp(16),0) }
         val hasSecret=aiPrefs.contains(pocketSecretPref)
@@ -673,6 +683,7 @@ class MainActivity : Activity() {
         aiPrefs.edit().putString("sources",arr.toString()).apply()
     }
     private fun aiSourceMenu() {
+        if(!aiEnabled) return
         val items=aiSources()
         val labels=listOf("İzinli HTTPS M3U kaynağı ekle")+items.map { "${it.country} • ${it.url.substringBefore('?')}" }
         AlertDialog.Builder(this).setTitle("AI arama kaynakları").setItems(labels.toTypedArray()) { _,i ->
@@ -720,6 +731,7 @@ class MainActivity : Activity() {
         return domains.any { host==it || host.endsWith(".$it") }
     }
     private fun aiCatalogMenu() {
+        if(!aiEnabled) return
         val items=aiCatalogs()
         val labels=listOf("Ülkeye göre değişen M3U adresi ekle","JSON kaynak kataloğu ekle","🌍 Otomatik kamu yayıncısı keşfi","📺 Resmî canlı yayınlar (EBS / EBS+)","M3U katalog dizini keşfi","Ek katalog adayları (2)")+items.map { "${it.mode} • ${it.address.substringBefore('?')}" }
         AlertDialog.Builder(this).setTitle("Çoklu kaynak keşfi").setItems(labels.toTypedArray()) { _,i ->
@@ -788,10 +800,11 @@ class MainActivity : Activity() {
     }
 
     private fun aiCatalogInventoryMenu() {
+        if(!aiEnabled) return
         val (summary,json)=aiCatalogInventorySnapshot()
         AlertDialog.Builder(this).setTitle("Ortak katalog envanteri").setMessage(summary)
             .setNeutralButton("Scanner karşılaştır") { _,_ -> aiScannerCompareMenu() }
-            .setNegativeButton("Geri") { _,_ -> aiCatalogMenu() }
+            .setNegativeButton(if(aiEnabled) "Geri" else "Kapat") { _,_ -> if(aiEnabled) aiCatalogMenu() }
             .setPositiveButton("JSON dışa aktar") { _,_ ->
                 Thread {
                     val name="Dilekci_WorldTV_Katalog_Envanteri_"+System.currentTimeMillis()+"_"+java.util.UUID.randomUUID().toString().substring(0,8)+".json"
@@ -800,7 +813,7 @@ class MainActivity : Activity() {
                         if(!isDestroyed && !isFinishing) {
                             AlertDialog.Builder(this).setTitle("Katalog envanteri")
                                 .setMessage(if(ok) "İndirilenler/Dilekci_AI/\n"+name+"\n\nYalnızca katalog bilgileri kaydedildi." else "JSON kaydedilemedi. Mevcut kayıtlar değiştirilmedi.")
-                                .setPositiveButton("Tamam") { _,_ -> aiCatalogMenu() }.show()
+                                .setPositiveButton("Tamam") { _,_ -> if(aiEnabled) aiCatalogMenu() }.show()
                         }
                     }
                 }.start()
@@ -812,6 +825,7 @@ class MainActivity : Activity() {
     private val scannerComparisonPrefs get()=getSharedPreferences("catalog_inventory_comparison_v1",MODE_PRIVATE)
 
     private fun aiScannerCompareMenu() {
+        if(!aiEnabled) return
         AlertDialog.Builder(this).setTitle("Scanner envanteri")
             .setItems(arrayOf("Scanner envanterini karşılaştır","Son kayıtlı karşılaştırma",
                 "Ek inceleme envanterini oku","Son ek envanter raporu","Ortak özet dosyasını bağla",
@@ -939,6 +953,7 @@ class MainActivity : Activity() {
 
     // Explicit local activity result; no file picker, network or channel data.
     private fun requestScannerReviewSummary() {
+        if(!aiEnabled) return
         if(readingSharedReviewSummary) return
         try {
             val request=Intent("com.dilekci.scanner.ai.pro.READ_REVIEW_SUMMARY").apply {
@@ -971,6 +986,7 @@ class MainActivity : Activity() {
     }
 
     private fun pickSharedReviewSummary() {
+        if(!aiEnabled) return
         if(readingSharedReviewSummary) return
         try {
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -991,6 +1007,7 @@ class MainActivity : Activity() {
     }
 
     private fun showCurrentSharedReviewSummary() {
+        if(!aiEnabled) return
         val link=sharedReviewPrefs.getString("uri",null)
         if(link.isNullOrEmpty()) {
             AlertDialog.Builder(this).setTitle("Ortak inceleme özeti")
@@ -1191,6 +1208,7 @@ class MainActivity : Activity() {
             "https://github.com/LITUATUI/M3UPT")
     )
     private fun aiExtraCatalogCandidates() {
+        if(!aiEnabled) return
         val saved=aiCatalogs()
         AlertDialog.Builder(this).setTitle("Ek M3U katalog adayları")
             .setItems(aiExtraCandidates.map { c ->
@@ -1215,7 +1233,7 @@ class MainActivity : Activity() {
                     }
                 }
                 dlg.show()
-            }.setNegativeButton("Geri") { _,_ -> aiCatalogMenu() }.show()
+            }.setNegativeButton(if(aiEnabled) "Geri" else "Kapat") { _,_ -> if(aiEnabled) aiCatalogMenu() }.show()
     }
     // Search only explicit published links in user-confirmed public catalog
     // indexes. No general web crawl, guessed paths, or automatic stream import.
@@ -1257,6 +1275,7 @@ class MainActivity : Activity() {
             !u.host.contains("..") }
     }
     private fun aiCatalogIndexMenu() {
+        if(!aiEnabled) return
         if(aiBusy) { toast("AI araması devam ediyor"); return }
         val field=input("İzinli katalog dizini HTTPS adresleri").apply {
             setSingleLine(false)
@@ -1273,9 +1292,10 @@ class MainActivity : Activity() {
                 if(pages.isEmpty() || entries.size>5 || entries.size!=pages.size ||
                     pages.any { m3uAddress(it)!=null }) toast("1–5 geçerli HTTPS katalog dizini adresi girin")
                 else aiInspectIndexPages(pages)
-            }.setNegativeButton("Geri") { _,_ -> aiCatalogMenu() }.show()
+            }.setNegativeButton(if(aiEnabled) "Geri" else "Kapat") { _,_ -> if(aiEnabled) aiCatalogMenu() }.show()
     }
     private fun aiInspectIndexPages(pages:List<String>) {
+        if(!aiEnabled) return
         if(aiBusy) return
         aiBusy=true
         val progress=importStatus("İzinli katalog dizinleri inceleniyor…")
@@ -1367,15 +1387,17 @@ class MainActivity : Activity() {
         else -> "Yanıt işleme hatası • "+(error?.javaClass?.simpleName ?: "Bilinmiyor")
     }
     private fun aiPublisherDiscoveryMenu() {
+        if(!aiEnabled) return
         if(aiBusy) { toast("AI araması devam ediyor"); return }
         val collator=Collator.getInstance(tr)
         val options=listOf("ALL")+codes.sortedWith { a,b -> collator.compare(countryName(a),countryName(b)) }
         AlertDialog.Builder(this).setTitle("Kamu yayıncısı keşfi • Ülke seç")
             .setItems(options.map { aiScopeLabel(it) }.toTypedArray()) { _,i ->
                 aiDiscoverPublishers(options[i])
-            }.setNegativeButton("Geri") { _,_ -> aiCatalogMenu() }.show()
+            }.setNegativeButton(if(aiEnabled) "Geri" else "Kapat") { _,_ -> if(aiEnabled) aiCatalogMenu() }.show()
     }
     private fun aiDiscoverPublishers(scope:String) {
+        if(!aiEnabled) return
         if(aiBusy || (scope!="ALL" && scope !in codes)) return
         val world=aiWorldCountries()
         if(world.isEmpty()) return
@@ -1472,7 +1494,7 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle("Resmî canlı yayınlar")
             .setItems(arrayOf("EBS • Avrupa Birliği haberleri","EBS+ • Avrupa Birliği etkinlikleri")) { _,index ->
                 openOfficialLive(index==1)
-            }.setNegativeButton("Geri") { _,_ -> aiCatalogMenu() }.show()
+            }.setNegativeButton(if(aiEnabled) "Geri" else "Kapat") { _,_ -> if(aiEnabled) aiCatalogMenu() }.show()
     }
     private fun openOfficialLive(plus:Boolean) {
         officialLiveDialog?.dismiss()
@@ -1702,6 +1724,7 @@ class MainActivity : Activity() {
         reload.post { if(!disposed && dialog.isShowing) reload.requestFocus() }
     }
     private fun aiPublisherDirectories() {
+        if(!aiEnabled) return
         val directories=listOf(
             "Avrupa • EBU" to "https://www.ebu.ch/about/members",
             "Asya ve Pasifik • ABU" to "https://www.abu.org.my/membership-2/",
@@ -1719,9 +1742,10 @@ class MainActivity : Activity() {
                             startActivity(Intent(Intent.ACTION_VIEW,android.net.Uri.parse(address)))
                         }.onFailure { toast("Tarayıcı bulunamadı; adresi başka cihazda açabilirsiniz.") }
                     }.setNegativeButton("Geri") { _,_ -> aiPublisherDirectories() }.show()
-            }.setNegativeButton("Geri") { _,_ -> aiCatalogMenu() }.show()
+            }.setNegativeButton(if(aiEnabled) "Geri" else "Kapat") { _,_ -> if(aiEnabled) aiCatalogMenu() }.show()
     }
     private fun aiWebSettings() {
+        if(!aiEnabled) return
         val box=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(16),0,dp(16),0) }
         val key=input("Mevcut Brave Search API anahtarı (isteğe bağlı)").apply {
             inputType=android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -2074,6 +2098,7 @@ class MainActivity : Activity() {
         return AiLocalReview(selected,scope,groups,quality.singleOrNull())
     }
     private fun aiLocalReviewReport(command:String) {
+        if(!aiEnabled) return
         val plan=try { aiParseLocalReview(command) } catch(e:Exception) {
             val message=when(e) {
                 is PocketAmbiguousCountry -> "Dünya geneli, kıta veya ülke listesinden yalnızca bir kapsam seçin."
@@ -2086,6 +2111,7 @@ class MainActivity : Activity() {
         aiLocalReviewReport(plan)
     }
     private fun aiLocalReviewReport(plan:AiLocalReview) {
+        if(!aiEnabled) return
         aiBusy=true
         val progress=importStatus("Kayıtlar yerel olarak inceleniyor…")
         Thread {
@@ -2164,6 +2190,7 @@ class MainActivity : Activity() {
         return AiCommand(code,groups)
     }
     private fun pocketConnectionTest() {
+        if(!aiEnabled) return
         if(aiBusy) { toast("AI işlemi devam ediyor"); return }
         val endpoint=aiEndpoint(aiPrefs.getString("endpoint", "").orEmpty())
         if(endpoint==null) { aiSettings(); return }
@@ -2294,6 +2321,7 @@ class MainActivity : Activity() {
     }
 
     private fun aiCommonCommand146(command:String) {
+        if(!aiEnabled) return
         if(aiBusy) { toast("AI araması devam ediyor"); return }
         if(command.isEmpty() || command.length>500) {
             toast("Geçerli bir ülke veya AI komutu yazın."); return
@@ -2649,6 +2677,7 @@ class MainActivity : Activity() {
     }
 
     private fun aiLiveSourceTransfer149(command:String,movies:Boolean) {
+        if(!aiEnabled) return
         if(aiBusy || busy || trialBusy) { toast("Diğer liste işleminin tamamlanmasını bekleyin."); return }
         if(command.isEmpty() || command.length>500) { toast("Geçerli bir ülke veya AI komutu yazın."); return }
         aiBusy=true
@@ -2869,6 +2898,7 @@ class MainActivity : Activity() {
     }
 
     private fun aiCommandMenu(movies:Boolean) {
+        if(!aiEnabled) return
         if(aiBusy) { toast("AI araması devam ediyor"); return }
         val example=if(movies) "Örn. Türkiye sinema" else "Örn. Tayland veya Dünya geneli haber"
         val title=if(movies) "AI • Sinema ve dizi M3U ara" else "AI • Canlı TV M3U ara"
@@ -2883,6 +2913,7 @@ class MainActivity : Activity() {
 
     // FINAL 157: keep metadata review available, but out of the M3U workflow.
     private fun aiMetadataMenu157() {
+        if(!aiEnabled) return
         if(aiBusy) { toast("AI araması devam ediyor"); return }
         val e=input("Örn. Dünya genelinde kanal kataloğunu incele")
         AlertDialog.Builder(this).setTitle("AI • Katalog / kayıt inceleme")
@@ -2896,6 +2927,7 @@ class MainActivity : Activity() {
     // Only the existing reviewed sender/receiver allowlist is eligible.
     // The name directory is untouched; never infer playback addresses from names.
     private fun aiApprovedTransferMenu147() {
+        if(!aiEnabled) return
         if(aiBusy || busy || trialBusy) {
             toast("Diğer liste işleminin tamamlanmasını bekleyin."); return
         }
@@ -2909,6 +2941,7 @@ class MainActivity : Activity() {
     }
 
     private fun aiApprovedTransfer147(command:String) {
+        if(!aiEnabled) return
         if(aiBusy || busy || trialBusy) {
             toast("Diğer liste işleminin tamamlanmasını bekleyin."); return
         }
@@ -2955,6 +2988,7 @@ class MainActivity : Activity() {
     }
 
     private fun aiLegacyCommandMenu() {
+        if(!aiEnabled) return
         if(aiBusy) { toast("AI araması devam ediyor"); return }
         val endpoint=aiEndpoint(aiPrefs.getString("endpoint","").orEmpty())
         val e=input("Örn. Türkiye, Almanya kayıtlı haber")
@@ -2996,6 +3030,7 @@ class MainActivity : Activity() {
             }.setNegativeButton("İptal",null).show()
     }
     private fun aiConfirmCommand(command:AiCommand,method:String="") {
+        if(!aiEnabled) return
         val groups=aiGroups.filter { it in command.groups }
         AlertDialog.Builder(this).setTitle("Arama onayı")
              .setMessage((if(method.isNotBlank()) method+"\n\n" else "")+aiScopeLabel(command.country)+"\n"+groups.joinToString(", ")+
@@ -3013,6 +3048,7 @@ class MainActivity : Activity() {
             }.setNegativeButton("İptal",null).show()
     }
     private fun aiEditGroups(command:AiCommand) {
+        if(!aiEnabled) return
         val selected=BooleanArray(aiGroups.size) { aiGroups[it] in command.groups }
         val dialog=AlertDialog.Builder(this).setTitle("Kategorileri seç")
             .setMultiChoiceItems(aiGroups.toTypedArray(),selected) { _,index,checked -> selected[index]=checked }
@@ -3163,6 +3199,7 @@ class MainActivity : Activity() {
     private fun aiWorldCountries():List<String> = (allowed.keys.filter { it in codes }.sorted()+codes.sorted()).distinct()
     private fun aiWorldCursorKey(command:AiCommand):String="world_cursor_v2_"+aiGroups.filter { it in command.groups }.joinToString("_")
     private fun aiSearch(command:AiCommand) {
+        if(!aiEnabled) return
         if(aiBusy) return
         aiBusy=true
         val global=command.country=="ALL"
@@ -3494,6 +3531,7 @@ class MainActivity : Activity() {
     }
 
     private fun aiScanSources(command:AiCommand,jobs:List<AiScanJob>,warnings:Int,countries:List<String>,nextCursor:Int?) {
+        if(!aiEnabled) return
         if(aiBusy) return
         aiBusy=true
         val progress=importStatus("İzinli kanal kaynakları aranıyor…")
@@ -3634,6 +3672,7 @@ class MainActivity : Activity() {
         }.start()
     }
     private fun aiShowResult() {
+        if(!aiEnabled) return
         val result=aiResult ?: run { toast("Henüz arama sonucu yok"); return }
         val counts=result.items.groupingBy { it.group }.eachCount()
         val details=aiGroups.joinToString("\n") { "$it: ${counts[it] ?: 0}" }
@@ -3942,7 +3981,7 @@ class MainActivity : Activity() {
     private fun showJsonInboxMenu() {
         if(isFinishing || isDestroyed || readingJsonInbox) return
         AlertDialog.Builder(this).setTitle("JSON yükle ve kaydet")
-            .setItems(arrayOf("JSON dosyası seç (tek / çoklu)","Kayıtlı JSON raporları","Ortak Scanner özet işlemleri")) { _,i ->
+            .setItems(arrayOf("JSON dosyası seç (tek / çoklu)","Kayıtlı JSON raporları")) { _,i ->
                 when(i) {
                     0 -> if(jsonInboxReady()) {
                         try {
@@ -3953,7 +3992,6 @@ class MainActivity : Activity() {
                         } catch(e:Exception) { toast("Dosya seçici bulunamadı") }
                     }
                     1 -> showJsonInboxArchive()
-                    2 -> aiScannerCompareMenu()
                 }
             }.setNegativeButton("Kapat",null).show()
     }
@@ -7284,7 +7322,7 @@ class MainActivity : Activity() {
     }
     private fun pickFile(request:Int=501) { try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="*/*" },request) } catch(e:Exception) { toast("Dosya seçici bulunamadı") } }
     override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?) {
-        super.onActivityResult(requestCode,resultCode,data); if(requestCode==jsonInboxPick) { jsonInboxResult(resultCode,data); return }; if(requestCode==534) { publisherDirectoryResult(resultCode,data); return }; if(requestCode==533) { manualScannerFileResult(resultCode,data); return }; if(requestCode==532) { automaticFolderResult(resultCode,data); return }; if(requestCode==530 || requestCode==531) { portableDocumentResult(requestCode,resultCode,data); return }; if(requestCode==520) { aiExportResult(resultCode,data); return }; if(requestCode==521) { aiScannerInventoryResult(resultCode,data); return }; if(requestCode==522) { reviewInventoryResult(resultCode,data); return }; if(requestCode==523) { sharedReviewSummaryResult(resultCode,data); return }; if(requestCode==524) { scannerDirectSummaryResult(resultCode,data); return }; if(requestCode !in 501..512) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy || trialBusy) { toast("Liste yükleniyor"); return }; busy=true
+        super.onActivityResult(requestCode,resultCode,data); if(requestCode==jsonInboxPick) { jsonInboxResult(resultCode,data); return }; if(requestCode==534) { publisherDirectoryResult(resultCode,data); return }; if(requestCode==533) { manualScannerFileResult(resultCode,data); return }; if(requestCode==532) { automaticFolderResult(resultCode,data); return }; if(requestCode==530 || requestCode==531) { portableDocumentResult(requestCode,resultCode,data); return }; if(requestCode==520) { if(aiEnabled) aiExportResult(resultCode,data); return }; if(requestCode==521) { if(aiEnabled) aiScannerInventoryResult(resultCode,data); return }; if(requestCode==522) { if(aiEnabled) reviewInventoryResult(resultCode,data); return }; if(requestCode==523) { if(aiEnabled) sharedReviewSummaryResult(resultCode,data); return }; if(requestCode==524) { if(aiEnabled) scannerDirectSummaryResult(resultCode,data); return }; if(requestCode !in 501..512) return; if(resultCode!=RESULT_OK) { replacement=null; return }; val uri=data?.data ?: return; if(busy || trialBusy) { toast("Liste yükleniyor"); return }; busy=true
         val manualCountry=if(requestCode==502) pendingWorldCountry else null; pendingWorldCountry=null
         val progress=importStatus("M3U dosyası yükleniyor...")
         Thread { try { val filename=contentResolver.query(uri,arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),null,null,null)?.use { c -> if(c.moveToFirst()) c.getString(0) else null } ?: "M3U dosyası"
