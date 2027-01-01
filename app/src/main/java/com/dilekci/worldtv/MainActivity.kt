@@ -151,6 +151,7 @@ class MainActivity : Activity() {
     private var country = "DE"
     private var current = 0
     private var player:ExoPlayer? = null
+    private var activePlayerView:PlayerView? = null
     private var screen:FrameLayout? = null
     private var panel:LinearLayout? = null
     private var content:LinearLayout? = null
@@ -6144,6 +6145,54 @@ class MainActivity : Activity() {
         if(busy) return; busy=true
         Thread { val ok=try { storeFiles(items) } catch(e:Exception) { false }; runOnUiThread { busy=false; if(!isDestroyed && !isFinishing) { if(ok) { files.clear(); files.addAll(items); if(screen==null) render() } else toast("Kayıt başarısız") } } }.start()
     }
+    // FINAL 161: lightweight playback status, independent from player diagnostics and data.
+    private val playbackStatusHandler=android.os.Handler(android.os.Looper.getMainLooper())
+    private var playbackStatusView:TextView?=null
+    private fun clearPlaybackStatus() {
+        playbackStatusHandler.removeCallbacksAndMessages(null)
+        playbackStatusView?.let { (it.parent as? FrameLayout)?.removeView(it) }
+        playbackStatusView=null
+    }
+    private fun showPlaybackStatus(p:ExoPlayer,message:String,hideAfter:Long=0L) {
+        val frame=screen ?: return
+        if(player!==p || isDestroyed || isFinishing) return
+        playbackStatusHandler.removeCallbacksAndMessages(null)
+        val status=playbackStatusView ?: TextView(this).apply {
+            textSize=16f; setTextColor(-1); gravity=Gravity.CENTER
+            setPadding(dp(16),dp(10),dp(16),dp(10))
+            maxLines=3; ellipsize=android.text.TextUtils.TruncateAt.END
+            isFocusable=false; isClickable=false
+            background=android.graphics.drawable.GradientDrawable().apply {
+                setColor(0xE6192638.toInt()); cornerRadius=dp(12).toFloat()
+            }
+        }.also { view ->
+            playbackStatusView=view
+            frame.addView(view,FrameLayout.LayoutParams(-1,-2,Gravity.TOP).apply {
+                setMargins(dp(16),dp(if(touchDevice) 64 else 16),dp(16),0)
+            })
+        }
+        status.text=playing.getOrNull(current)?.name.orEmpty()+"\n"+message
+        status.visibility=View.VISIBLE
+        if(hideAfter>0L) playbackStatusHandler.postDelayed({
+            if(player===p && playbackStatusView===status) status.visibility=View.GONE
+        },hideAfter)
+    }
+    private fun stepPlaybackChannel(delta:Int) {
+        if(playbackVod() || playing.isEmpty()) return
+        val next=current+delta
+        if(next !in playing.indices) { toast(if(delta<0) "İlk kanal" else "Son kanal"); return }
+        if(panel!=null) hideSide()
+        play(next)
+    }
+    private fun seekPlaybackStep(p:ExoPlayer,back:Boolean) {
+        if(player!==p || !playbackVod()) return
+        if(!p.isCurrentMediaItemSeekable) {
+            showPlaybackOverlay("ℹ","Bu yayın sarılamıyor"); return
+        }
+        val next=(p.currentPosition+if(back) -10000L else 10000L).coerceAtLeast(0L)
+        p.seekTo(if(p.duration>0) next.coerceAtMost(p.duration) else next)
+        showPlaybackOverlay(if(back) "⏪" else "⏩",if(back) "10 saniye geri" else "10 saniye ileri")
+    }
     private val overlayHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var playbackOverlay: LinearLayout? = null
     private var overlayTime: TextView? = null
@@ -6453,7 +6502,14 @@ class MainActivity : Activity() {
             else { closeVideo(); render() }
         }
         control("Oynat / Duraklat") { togglePlayback(p) }
-        if(!vod) control("Liste") { if(panel==null) side() else hideSide() }
+        if(vod) {
+            control("10 sn geri") { seekPlaybackStep(p,true) }
+            control("10 sn ileri") { seekPlaybackStep(p,false) }
+        } else {
+            control("Liste") { if(panel==null) side() else hideSide() }
+            control("Önceki") { stepPlaybackChannel(-1) }
+            control("Sonraki") { stepPlaybackChannel(1) }
+        }
         control("Kalite") { showPlaybackOverlay("ℹ",playbackQualityInfo(p)) }
         control("Teşhis") { showPlaybackDiagnosis(p) }
         control("Kaydet") { saveTrial() }
@@ -6479,7 +6535,7 @@ class MainActivity : Activity() {
         if(category==trial && cacheSyncing) { toast("Deneme listesi güncelleniyor"); return }
         val a=displayed; if(i !in a.indices) return; closeVideo(); playing=a
         val f=FrameLayout(this).apply { setBackgroundColor(0xFF000000.toInt()); isFocusable=true; isFocusableInTouchMode=true }; screen=f
-        addContentView(f,FrameLayout.LayoutParams(-1,-1)); val pv=PlayerView(this).apply { useController=false }; f.addView(pv,FrameLayout.LayoutParams(-1,-1))
+        addContentView(f,FrameLayout.LayoutParams(-1,-1)); val pv=PlayerView(this).apply { useController=false }; activePlayerView=pv; f.addView(pv,FrameLayout.LayoutParams(-1,-1))
         val vod=category in listOf(cinema,series,docs) || (category==favorites && a[i].group in listOf(cinema,series,docs))
         val loadControl=androidx.media3.exoplayer.DefaultLoadControl.Builder()
             .setBufferDurationsMs(if(vod) 30000 else 20000,if(vod) 90000 else 60000,1500,if(vod) 6000 else 5000)
@@ -6506,16 +6562,36 @@ class MainActivity : Activity() {
                     updateDiagnosisState(d)
                 }
             }
+            override fun onPlaybackStateChanged(playbackState:Int) {
+                if(player!==p) return
+                when(playbackState) {
+                    Player.STATE_BUFFERING -> if(p.playWhenReady) showPlaybackStatus(p,"Yayın hazırlanıyor / tamponlanıyor…")
+                    Player.STATE_ENDED -> showPlaybackStatus(p,"Yayın sona erdi",3500L)
+                    else -> Unit
+                }
+            }
+            override fun onPlayWhenReadyChanged(playWhenReady:Boolean,reason:Int) {
+                if(player!==p) return
+                if(!playWhenReady) {
+                    playbackStatusHandler.removeCallbacksAndMessages(null)
+                    playbackStatusView?.visibility=View.GONE
+                } else if(p.playbackState==Player.STATE_BUFFERING) {
+                    showPlaybackStatus(p,"Yayın hazırlanıyor / tamponlanıyor…")
+                }
+            }
             override fun onIsPlayingChanged(isPlaying:Boolean) {
+                if(player!==p) return
                 if(!isPlaying) qualitySession?.takeIf { it.player===p }?.stableSince=0L
                 if(isPlaying) {
                     confirmed=true
+                    showPlaybackStatus(p,"Oynatılıyor",1800L)
                     val item=p.currentMediaItem
                     retryHandler.removeCallbacksAndMessages(null)
                     retryHandler.postDelayed({ if(player===p && p.currentMediaItem==item && p.isPlaying) retryCount=0 },30000L)
                 }
             }
             override fun onPlayerError(error:PlaybackException) {
+                if(player!==p) return
                 activeDiagnosis(p)?.let { diagnosisError(it,"${error.errorCode} (${error.errorCodeName})") }
                 qualitySession?.takeIf { it.player===p }?.let {
                     it.stableSince=0L
@@ -6526,6 +6602,7 @@ class MainActivity : Activity() {
                 retryHandler.removeCallbacksAndMessages(null)
                 if((error.errorCode in 2000..2002 || error.errorCode==PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) && retryCount<3 && p.playWhenReady) {
                     retryCount++
+                    showPlaybackStatus(p,"Bağlantı yeniden deneniyor ($retryCount/3)")
                     val failedItem=p.currentMediaItem
                     val behind=error.errorCode==PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW
                     retryHandler.postDelayed({
@@ -6535,10 +6612,13 @@ class MainActivity : Activity() {
                             p.prepare()
                         }
                     }, 2500L*retryCount)
-                } else toast("Yayın açılamadı")
+                } else {
+                    showPlaybackStatus(p,"Yayın açılamadı",5000L)
+                    toast("Yayın açılamadı")
+                }
             }
         })
-        play(i); addTouchPlaybackControls(f,p,vod); f.requestFocus()
+        addTouchPlaybackControls(f,p,vod); play(i); f.requestFocus()
     }
     private fun play(i:Int) {
         val c=playing.getOrNull(i) ?: return
@@ -6547,6 +6627,8 @@ class MainActivity : Activity() {
         clearDiagnosis()
         clearSmartQuality()
         saveMoviePosition(); current=i; if(playbackVod() && panel!=null) hideSide(); confirmed=false; retryCount=0; retryHandler.removeCallbacksAndMessages(null)
+        hidePlaybackOverlay()
+        showPlaybackStatus(p,"Yayın hazırlanıyor…")
         val m=MediaItem.Builder().setUri(c.url); if(c.hls) m.setMimeType(MimeTypes.APPLICATION_M3U8)
         try {
             val media=m.build()
@@ -6561,7 +6643,7 @@ class MainActivity : Activity() {
                 it.setupFailed=true
                 diagnosisError(it,"Başlatma hatası (yerel)")
             }
-            clearSmartQuality(); toast("Yayın açılamadı")
+            clearSmartQuality(); showPlaybackStatus(p,"Yayın açılamadı",5000L); toast("Yayın açılamadı")
         }
     }
     private fun side() {
@@ -6576,7 +6658,18 @@ class MainActivity : Activity() {
         val lv=channelList(playing) { i->play(i) }; p.addView(lv,LinearLayout.LayoutParams(-1,0,1f)); lv.requestFocus(); lv.setSelection(current)
     }
     private fun hideSide() { panel?.let { (it.parent as? FrameLayout)?.removeView(it) }; panel=null; screen?.requestFocus() }
-    private fun closeVideo() { clearDiagnosis(); clearSmartQuality(); qualityMeter=null; hidePlaybackOverlay(); if(player!=null) saveMoviePosition(); retryHandler.removeCallbacksAndMessages(null); hideSide(); player?.release(); player=null; screen?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }; screen=null; playing=emptyList(); confirmed=false }
+    private fun closeVideo() {
+        clearDiagnosis(); clearSmartQuality(); qualityMeter=null; hidePlaybackOverlay(); clearPlaybackStatus()
+        if(player!=null) saveMoviePosition()
+        retryHandler.removeCallbacksAndMessages(null); hideSide()
+        val previous=player
+        player=null
+        // Detach the view before release and ignore callbacks from the previous player.
+        activePlayerView?.player=null; activePlayerView=null
+        previous?.release()
+        screen?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }
+        screen=null; playing=emptyList(); confirmed=false
+    }
     private fun saveTrial() {
         if(busy) { toast("Liste işlemi devam ediyor"); return }
         if(category==favorites) { toast("Kanal zaten Favoriler bölümünde"); return }
@@ -7507,18 +7600,37 @@ class MainActivity : Activity() {
             if(event.action==KeyEvent.ACTION_UP && !event.isCanceled) player?.let { showPlaybackOverlay("ℹ",playbackQualityInfo(it)) }
             return true
         }
+        if(screen!=null && event.keyCode in listOf(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,KeyEvent.KEYCODE_MEDIA_PLAY,KeyEvent.KEYCODE_MEDIA_PAUSE)) {
+            if(event.action==KeyEvent.ACTION_UP && !event.isCanceled) player?.let { p ->
+                when(event.keyCode) {
+                    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> togglePlayback(p)
+                    KeyEvent.KEYCODE_MEDIA_PLAY -> { p.play(); showPlaybackOverlay("▶","Oynatılıyor") }
+                    KeyEvent.KEYCODE_MEDIA_PAUSE -> { p.pause(); showPlaybackOverlay("⏸","Duraklatıldı") }
+                    else -> Unit
+                }
+            }
+            return true
+        }
+        if(screen!=null && !playbackVod() && event.keyCode in listOf(KeyEvent.KEYCODE_CHANNEL_UP,KeyEvent.KEYCODE_CHANNEL_DOWN)) {
+            if(event.action==KeyEvent.ACTION_UP && !event.isCanceled)
+                stepPlaybackChannel(if(event.keyCode==KeyEvent.KEYCODE_CHANNEL_UP) 1 else -1)
+            return true
+        }
+        if(screen!=null && !playbackVod() && event.keyCode in listOf(KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT)) {
+            // Only the first key-down toggles the live list. Holding a direction cannot reopen it.
+            if(event.action==KeyEvent.ACTION_DOWN && event.repeatCount==0) {
+                if(panel==null) side()
+                else if(event.keyCode==KeyEvent.KEYCODE_DPAD_RIGHT) hideSide()
+            }
+            return true
+        }
         if(screen!=null && playbackVod()) {
             val key=event.keyCode
             if(key in listOf(KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT,KeyEvent.KEYCODE_DPAD_UP,KeyEvent.KEYCODE_DPAD_DOWN,KeyEvent.KEYCODE_DPAD_CENTER,KeyEvent.KEYCODE_ENTER)) {
                 if(event.action==KeyEvent.ACTION_UP && !event.isCanceled) player?.let { p ->
                     when(key) {
                         KeyEvent.KEYCODE_DPAD_CENTER,KeyEvent.KEYCODE_ENTER -> if(event.eventTime-event.downTime>=700) saveTrial() else togglePlayback(p)
-                        KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT -> if(p.isCurrentMediaItemSeekable) {
-                            val next=(p.currentPosition+if(key==KeyEvent.KEYCODE_DPAD_LEFT) -10000L else 10000L).coerceAtLeast(0L)
-                            p.seekTo(if(p.duration>0) next.coerceAtMost(p.duration) else next)
-                            val back=key==KeyEvent.KEYCODE_DPAD_LEFT
-                            showPlaybackOverlay(if(back) "⏪" else "⏩",if(back) "10 saniye geri" else "10 saniye ileri")
-                        } else showPlaybackOverlay("ℹ","Bu yayın sarılamıyor")
+                        KeyEvent.KEYCODE_DPAD_LEFT,KeyEvent.KEYCODE_DPAD_RIGHT -> seekPlaybackStep(p,key==KeyEvent.KEYCODE_DPAD_LEFT)
                         KeyEvent.KEYCODE_DPAD_UP -> showPlaybackOverlay(if(p.playWhenReady) "▶" else "⏸",playing.getOrNull(current)?.name ?: vodName())
                         KeyEvent.KEYCODE_DPAD_DOWN -> showPlaybackOverlay(if(p.playWhenReady) "▶" else "⏸","${when(playbackCategory()) { series->"Dizi"; docs->"Belgesel"; else->"Film" }} süresi")
                     }
