@@ -4165,7 +4165,6 @@ class MainActivity : Activity() {
         }
         if(target==trial || target==iptvTrial) extras.add("JSON YÜKLE / KAYDET" to { showJsonInboxMenu() })
         if(target==iptvTrial) extras.add("Scanner'a M3U dosyası gönder" to { pickFile(533) })
-        if(target==iptvTrial) extras.add("Ortak yayıncı kaynak dizini (JSON)" to { showPublisherDirectory() })
         if(target==trial || target==iptvTrial) {
             extras.add(0,"Otomatik Kategori Bulma" to { chooseTrialCategoryScan(target) })
         }
